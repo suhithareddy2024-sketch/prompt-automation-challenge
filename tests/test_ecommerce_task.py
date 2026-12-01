@@ -321,3 +321,94 @@ def test_build_chain_returns_lcel_sequence() -> None:
 
     assert runnable is not None
     assert runnable.first == get_ecommerce_prompt()
+
+
+def test_ecommerce_distinguishes_low_vs_medium_risk_tiers_and_negative_price_drops() -> None:
+    """Low-risk recommendations vs. medium-risk payment/price-drop gates are classified accurately."""
+    factory, executor = _make_executor()
+    chain = EcommerceAnalysisChain(executor=executor)
+    chat_model = factory.get_chat_model()
+
+    # 1. Low-risk reversible recommendation workflow
+    low_payload = _valid_llm_payload(
+        task_name="Catalog Product Recommendations",
+        automation_level=AutomationLevel.PARTIAL.value,
+    )
+    with patch.object(
+        chat_model.client.models,
+        "generate_content",
+        MagicMock(return_value=_make_genai_response(low_payload)),
+    ):
+        low_res = chain.analyze(
+            {
+                "task_name": "Catalog Product Recommendations",
+                "workflow_category": "product_recommendations",
+                "task_description": "Recommend related catalog items based on browsing context.",
+            }
+        )
+    assert low_res.operation_risk_tier == "low"
+    assert low_res.low_risk_operations_guidance
+    assert low_res.risk_based_automation_recommendations
+
+    # 2. Steep negative price drop + payment verification -> medium tier + HITL downgrade
+    med_payload = _valid_llm_payload(
+        task_name="Steep Markdown & Payment Verification",
+        automation_level=AutomationLevel.FULL.value,
+    )
+    with patch.object(
+        chat_model.client.models,
+        "generate_content",
+        MagicMock(return_value=_make_genai_response(med_payload)),
+    ):
+        med_res = chain.analyze(
+            {
+                "task_name": "Steep Markdown & Payment Verification",
+                "workflow_category": "payment_verification",
+                "task_description": "Verify card AVS/3DS signals and apply -35% clearance pricing.",
+                "proposed_price_change_pct": -35.0,
+                "involves_financial_transaction": True,
+            }
+        )
+    assert med_res.operation_risk_tier == "medium"
+    assert med_res.automation_level == AutomationLevel.HUMAN_IN_THE_LOOP
+    assert any("avs/cvv/3ds" in req.lower() for req in med_res.human_approval_requirements)
+
+
+def test_ecommerce_model_input_inventory_gate_and_invalid_type_handling() -> None:
+    """Direct EcommerceTaskInput, inventory gates, invalid types, and blank schema items behave properly."""
+    factory, executor = _make_executor()
+    chain = EcommerceAnalysisChain(executor=executor)
+    chat_model = factory.get_chat_model()
+
+    task_model = EcommerceTaskInput(
+        task_name="Warehouse Inventory Sync",
+        workflow_category="inventory_management",
+        task_description="Reconcile warehouse stock reservations across regional fulfillment centers.",
+        transaction_limits=EcommerceTransactionLimits(max_autonomous_order_value=100.0),
+    )
+    payload = _valid_llm_payload(
+        task_name=task_model.task_name,
+        automation_level=AutomationLevel.PARTIAL.value,
+    )
+    with patch.object(
+        chat_model.client.models,
+        "generate_content",
+        MagicMock(return_value=_make_genai_response(payload)),
+    ):
+        result = chain.analyze(task_model)
+
+    assert result.automation_level == AutomationLevel.PARTIAL
+    assert any("inventory management gate" in r.lower() for r in result.human_approval_requirements)
+
+    with pytest.raises(TypeError):
+        chain.analyze(["not", "a", "mapping"])  # type: ignore[arg-type]
+
+    bad_blank = _valid_llm_payload()
+    bad_blank["real_world_applications"] = ["   "]
+    with pytest.raises(ValidationError):
+        EcommerceRiskAnalysis.model_validate(bad_blank)
+
+    bad_score = _valid_llm_payload()
+    bad_score["feasibility_score"] = 105
+    with pytest.raises(ValidationError):
+        EcommerceRiskAnalysis.model_validate(bad_score)

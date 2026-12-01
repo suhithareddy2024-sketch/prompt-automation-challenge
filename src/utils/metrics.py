@@ -4,23 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
-class TaskStatus(str, Enum):
+class TaskStatus(StrEnum):
     """Lifecycle status of an orchestrated task or LLM call."""
 
     PENDING = "pending"
     RUNNING = "running"
     SUCCEEDED = "succeeded"
+    PARTIAL_FAILURE = "partial_failure"
     FAILED = "failed"
     BLOCKED_BY_SECURITY = "blocked_by_security"
 
 
-class ExecutionMode(str, Enum):
+class ExecutionMode(StrEnum):
     """Truthful indicator of whether execution hit live Gemini API or a mock."""
 
     LIVE = "live"
@@ -47,7 +48,17 @@ class TaskExecutionRecord(BaseModel):
     cache_hit: bool = False
     execution_mode: ExecutionMode
     error_type: str | None = None
-    report_paths: dict[str, str] = {}
+    error_message: str | None = None
+    report_paths: dict[str, str] = Field(default_factory=dict)
+
+
+def _first_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
+    """Return the first non-boolean integer value matching any candidate key."""
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
 
 
 def extract_token_usage(message: Any) -> TokenUsage | None:
@@ -64,17 +75,17 @@ def extract_token_usage(message: Any) -> TokenUsage | None:
     if not isinstance(usage_meta, Mapping):
         return None
 
-    input_tokens = usage_meta.get("input_tokens") or usage_meta.get("prompt_token_count")
-    output_tokens = usage_meta.get("output_tokens") or usage_meta.get("candidates_token_count")
-    total_tokens = usage_meta.get("total_tokens") or usage_meta.get("total_token_count")
+    input_tokens = _first_int(usage_meta, "input_tokens", "prompt_token_count")
+    output_tokens = _first_int(usage_meta, "output_tokens", "candidates_token_count")
+    total_tokens = _first_int(usage_meta, "total_tokens", "total_token_count")
 
-    if not any(isinstance(v, int) for v in (input_tokens, output_tokens, total_tokens)):
+    if input_tokens is None and output_tokens is None and total_tokens is None:
         return None
 
     return TokenUsage(
-        input_tokens=input_tokens if isinstance(input_tokens, int) else None,
-        output_tokens=output_tokens if isinstance(output_tokens, int) else None,
-        total_tokens=total_tokens if isinstance(total_tokens, int) else None,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
     )
 
 

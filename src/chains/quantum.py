@@ -27,7 +27,7 @@ _DEFAULT_CATEGORY_TITLES: dict[CriticalityLevel, str] = {
 
 _BASELINE_QUANTUM_LIMITATIONS: tuple[str, ...] = (
     "Quantum computing is not automatically faster than classical AI; speedups apply only to narrow problem structures.",
-    "Present-day NISQ hardware is constrained by limited qubit counts, noise, decoherence, and lack of fault-tolerant error correction.",
+    "Present-day NISQ hardware is constrained by qubit instability, limited qubit counts, noise, decoherence, and lack of fault-tolerant error correction.",
     "Classical-to-quantum data encoding (input/output bottlenecks) can erase theoretical algorithmic speedups for data-heavy workflows.",
 )
 
@@ -36,6 +36,7 @@ class QuantumComparisonChain(BaseAnalysisChain[QuantumComparisonAnalysis]):
     """Compares classical AI and quantum computing across low-, medium-, and high-criticality tasks."""
 
     task_name = "quantum"
+    input_schema = QuantumTaskInput
     output_schema = QuantumComparisonAnalysis
 
     def get_prompt(self) -> ChatPromptTemplate:
@@ -72,10 +73,11 @@ class QuantumComparisonChain(BaseAnalysisChain[QuantumComparisonAnalysis]):
             output_schema=self.output_schema,
             variables=variables,
         )
-        return self._enforce_scientific_rigor(
+        enforced = self._enforce_scientific_rigor(
             analysis=analysis,
             requested_criticality=task_input.criticality_level,
         )
+        return self.enforce_output_security(enforced)
 
     def analyze_all_categories(
         self,
@@ -99,8 +101,9 @@ class QuantumComparisonChain(BaseAnalysisChain[QuantumComparisonAnalysis]):
             results[level] = self.analyze(task_input)
         return results
 
-    @staticmethod
+    @classmethod
     def _validate_input(
+        cls,
         payload: Mapping[str, Any] | QuantumTaskInput,
     ) -> QuantumTaskInput:
         """Validate input payload and supply default category labels when omitted."""
@@ -113,26 +116,32 @@ class QuantumComparisonChain(BaseAnalysisChain[QuantumComparisonAnalysis]):
             )
 
         normalized = dict(payload)
-        if "criticality_level" in normalized and "task_category" not in normalized:
-            level = CriticalityLevel(normalized["criticality_level"])
-            normalized["task_category"] = _DEFAULT_CATEGORY_TITLES[level]
+        raw_level = normalized.get("criticality_level")
+        if isinstance(raw_level, str):
+            normalized["criticality_level"] = raw_level.strip().lower()
 
-        return QuantumTaskInput.model_validate(normalized)
+        if "criticality_level" in normalized and not normalized.get("task_category"):
+            try:
+                level = CriticalityLevel(normalized["criticality_level"])
+            except ValueError:
+                level = None
+            if level is not None:
+                normalized["task_category"] = _DEFAULT_CATEGORY_TITLES[level]
 
-    @staticmethod
+        return cls.validate_model_input(normalized, QuantumTaskInput)
+
+    @classmethod
     def _enforce_scientific_rigor(
+        cls,
         *,
         analysis: QuantumComparisonAnalysis,
         requested_criticality: CriticalityLevel,
     ) -> QuantumComparisonAnalysis:
         """Enforce non-overclaiming NISQ reality checks and schema invariants."""
-        limitations: list[str] = []
-        seen: set[str] = set()
-        for item in [*analysis.limitations, *_BASELINE_QUANTUM_LIMITATIONS]:
-            cleaned = item.strip()
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                limitations.append(cleaned)
+        limitations = cls.merge_unique_items(
+            analysis.limitations,
+            _BASELINE_QUANTUM_LIMITATIONS,
+        )
 
         quantum_feasibility = analysis.quantum_computing_feasibility
         if quantum_feasibility.maturity_stage == QuantumMaturityStage.PRODUCTION_READY:
@@ -162,6 +171,7 @@ class QuantumComparisonChain(BaseAnalysisChain[QuantumComparisonAnalysis]):
                 "criticality_level": requested_criticality,
                 "quantum_computing_feasibility": quantum_feasibility,
                 "limitations": limitations,
+                "can_replace_classical_ai_currently": False,
                 "quantum_automatically_faster_claim_rejected": True,
                 "no_fabricated_benchmarks_confirmed": True,
             }

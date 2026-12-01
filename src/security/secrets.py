@@ -14,10 +14,26 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AIza[0-9A-Za-z_\-]{12,}"),
     # Generic key/token query or header values
     re.compile(
-        r"(?i)(api[_-]?key|google_api_key|gemini_api_key|authorization|bearer)"
+        r"(?i)(api[_-]?key|google_api_key|gemini_api_key|authorization|bearer|x-goog-api-key)"
         r"(\s*[:=]\s*(?:Bearer\s+)?)"
         r"([^\s,;'\"]+)"
     ),
+)
+
+_PHI_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # US SSN pattern (dashed or labeled)
+    re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+    re.compile(r"(?i)\bSSN\s*[:#-]?\s*\d{9}\b"),
+    # Email addresses
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+    # Phone numbers (optional country code and parenthesized area code)
+    re.compile(r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b"),
+    # Medical Record Numbers (MRN)
+    re.compile(r"(?i)\bMRN\s*[:#-]?\s*[A-Za-z0-9-]{4,}\b"),
+    # Date of birth markers
+    re.compile(r"(?i)\b(?:DOB|date\s+of\s+birth)\s*[:=-]\s*\S+"),
+    # Labeled patient names / street addresses
+    re.compile(r"(?i)\bpatient\s*(?:name)?\s*[:=-]\s*[A-Za-z][A-Za-z .'-]{1,60}"),
 )
 
 _SECRET_LOCK = threading.Lock()
@@ -71,6 +87,23 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     return sanitized
 
 
+def redact_phi(text: str) -> str:
+    """Redact common patient-identifiable information (PHI) from text."""
+    if not text:
+        return text
+    sanitized = text
+    for pattern in _PHI_PATTERNS:
+        sanitized = pattern.sub("[REDACTED_PHI]", sanitized)
+    return sanitized
+
+
+def contains_phi(text: str) -> bool:
+    """Return True if text matches any known PHI identifier pattern."""
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _PHI_PATTERNS)
+
+
 class SecretMaskingFilter(logging.Filter):
     """Logging filter that redacts secrets from formatted log messages and args."""
 
@@ -92,3 +125,24 @@ class SecretMaskingFilter(logging.Filter):
         if record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
         return True
+
+
+class RedactingFormatter(logging.Formatter):
+    """Logging formatter that redacts secrets (and optional PHI) from records and tracebacks."""
+
+    def __init__(
+        self,
+        fmt: str | None = None,
+        datefmt: str | None = None,
+        *,
+        redact_patient_data: bool = False,
+    ) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt)
+        self._redact_patient_data = redact_patient_data
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Format the log record and redact secrets including exception tracebacks."""
+        formatted = redact_secrets(super().format(record))
+        if self._redact_patient_data:
+            formatted = redact_phi(formatted)
+        return formatted

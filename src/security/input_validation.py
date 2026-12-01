@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from src.utils.error_handler import SecurityGuardrailError
 
@@ -180,16 +181,22 @@ def validate_safe_path(
     """Resolve target_name safely inside base_dir, rejecting any path traversal attempt."""
     if not isinstance(target_name, str) or not target_name.strip():
         raise SecurityGuardrailError("Report filename must be a non-empty string.")
-
-    cleaned = normalize_unicode(target_name)
-    if "\x00" in cleaned or "/" in cleaned or "\\" in cleaned:
+    if target_name != target_name.rstrip(". "):
         raise SecurityGuardrailError(
-            "Invalid report filename: path separators and subdirectories are not permitted."
+            "Invalid report filename: trailing dots or whitespace are not permitted."
         )
 
-    if ".." in cleaned or ":" in cleaned or cleaned.startswith("."):
+    cleaned = normalize_unicode(target_name)
+    decoded = unquote(cleaned)
+    if len(cleaned) > 200:
+        raise SecurityGuardrailError("Invalid report filename: exceeds maximum length (200).")
+    if any(
+        token in check
+        for check in (cleaned, decoded)
+        for token in ("\x00", "/", "\\", "..", ":")
+    ) or "%" in cleaned or cleaned.startswith("."):
         raise SecurityGuardrailError(
-            "Invalid report filename: traversal sequences or drive prefixes are forbidden."
+            "Invalid report filename: path separators, traversal sequences, or drive prefixes are forbidden."
         )
 
     candidate = Path(cleaned)
@@ -199,7 +206,8 @@ def validate_safe_path(
         )
 
     stem_upper = candidate.stem.upper()
-    if stem_upper in _WINDOWS_RESERVED_NAMES:
+    leading_part_upper = cleaned.split(".", 1)[0].upper()
+    if stem_upper in _WINDOWS_RESERVED_NAMES or leading_part_upper in _WINDOWS_RESERVED_NAMES:
         raise SecurityGuardrailError(
             f"Invalid report filename: {candidate.stem!r} is a reserved system name."
         )
@@ -208,6 +216,9 @@ def validate_safe_path(
         raise SecurityGuardrailError(
             f"Unsupported report extension {candidate.suffix!r}; allowed: {allowed_extensions}"
         )
+
+    if base_dir.is_symlink():
+        raise SecurityGuardrailError("Output base directory cannot be a symbolic link.")
 
     resolved_base = base_dir.resolve()
     resolved_target = (resolved_base / candidate.name).resolve()

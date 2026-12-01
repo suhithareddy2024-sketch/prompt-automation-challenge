@@ -4,11 +4,13 @@
 !.env.example
 *.pem
 *.key
+*.secret
 
 # Virtual environments
 .venv/
 venv/
 env/
+ENV/
 
 # Python caches & build artifacts
 __pycache__/
@@ -19,20 +21,33 @@ __pycache__/
 build/
 dist/
 
-# Testing & tooling caches
+# Testing, coverage & static analysis caches
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
 .mypy_cache/
 .ruff_cache/
 
-# Generated outputs and logs
-output/*
+# Temporary files, logs & runtime outputs
 logs/
 *.log
+*.tmp
+*.bak
+*.swp
+*~
+.tmp_*
+output/*
+!output/.gitkeep
 
-# IDE / OS metadata
+# Archives & packages
+*.zip
+*.tar.gz
+
+# IDE & OS metadata
 .vscode/
 .idea/
+*.sublime-*
 .DS_Store
 Thumbs.db
+desktop.ini

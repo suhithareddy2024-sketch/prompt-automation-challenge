@@ -50,10 +50,6 @@ class GeminiClientFactory:
 
     def get_chat_model_with_cache_status(self) -> tuple[ChatGoogleGenerativeAI, bool]:
         """Return (model, cache_hit), initializing ChatGoogleGenerativeAI at most once."""
-        if self._cached_model is not None:
-            self.cache_hits += 1
-            return self._cached_model, True
-
         with self._lock:
             if self._cached_model is not None:
                 self.cache_hits += 1
@@ -131,6 +127,11 @@ class GeminiChainExecutor:
         self._retry_min_wait_seconds = retry_min_wait_seconds
         self._retry_max_wait_seconds = retry_max_wait_seconds
         self._metrics = metrics or ExecutionMetrics()
+        self._structured_cache_lock = threading.Lock()
+        self._structured_llm_cache: dict[
+            tuple[type[BaseModel], bool],
+            tuple[ChatGoogleGenerativeAI, Runnable[Any, Any]],
+        ] = {}
 
     @property
     def factory(self) -> GeminiClientFactory:
@@ -150,6 +151,42 @@ class GeminiChainExecutor:
         chat_model = self._factory.get_chat_model()
         return prompt | chat_model | StrOutputParser()
 
+    def _get_structured_llm(
+        self,
+        chat_model: ChatGoogleGenerativeAI,
+        output_schema: type[TModel],
+        *,
+        include_raw: bool = True,
+    ) -> Runnable[Any, Any]:
+        """Return a cached with_structured_output binding for the active chat_model."""
+        cache_key = (output_schema, include_raw)
+        with self._structured_cache_lock:
+            cached = self._structured_llm_cache.get(cache_key)
+            if cached is not None and cached[0] is chat_model:
+                return cached[1]
+            structured_llm = chat_model.with_structured_output(
+                output_schema,
+                method="json_schema",
+                include_raw=include_raw,
+            )
+            self._structured_llm_cache[cache_key] = (chat_model, structured_llm)
+            return structured_llm
+
+    def _compose_structured_chain(
+        self,
+        chat_model: ChatGoogleGenerativeAI,
+        prompt: ChatPromptTemplate,
+        output_schema: type[TModel],
+        *,
+        include_raw: bool = True,
+    ) -> Runnable[dict[str, Any], Any]:
+        structured_llm = self._get_structured_llm(
+            chat_model=chat_model,
+            output_schema=output_schema,
+            include_raw=include_raw,
+        )
+        return prompt | structured_llm
+
     def build_structured_chain(
         self,
         prompt: ChatPromptTemplate,
@@ -159,12 +196,12 @@ class GeminiChainExecutor:
     ) -> Runnable[dict[str, Any], Any]:
         """Compose an LCEL structured-output chain using native JSON schema binding."""
         chat_model = self._factory.get_chat_model()
-        structured_llm = chat_model.with_structured_output(
-            output_schema,
-            method="json_schema",
+        return self._compose_structured_chain(
+            chat_model=chat_model,
+            prompt=prompt,
+            output_schema=output_schema,
             include_raw=include_raw,
         )
-        return prompt | structured_llm
 
     def invoke_text(
         self,
@@ -195,8 +232,9 @@ class GeminiChainExecutor:
         payload = dict(variables or {})
         self._validate_prompt_formatting(prompt, payload)
 
-        _, was_cache_hit = self._factory.get_chat_model_with_cache_status()
-        chain = self.build_structured_chain(
+        chat_model, was_cache_hit = self._factory.get_chat_model_with_cache_status()
+        chain = self._compose_structured_chain(
+            chat_model=chat_model,
             prompt=prompt,
             output_schema=output_schema,
             include_raw=True,
@@ -268,8 +306,16 @@ class GeminiChainExecutor:
 
             self._record_response_tokens(output)
             validated = validator(output)
-        except Exception:
+        except Exception as exc:
             self._metrics.failed_runs += 1
+            logger.error(
+                "Gemini %s invocation failed | error_type=%s | attempts=%d | mode=%s | detail=%s",
+                operation_label,
+                type(exc).__name__,
+                attempts_made,
+                execution_mode.value,
+                exc,
+            )
             raise
 
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0

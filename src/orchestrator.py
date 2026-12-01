@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from src.chains.base import orchestrated_security_context
 from src.chains import (
     BaseAnalysisChain,
     EcommerceAnalysisChain,
@@ -27,7 +28,7 @@ from src.security.prompt_injection import (
     PromptInjectionDetector,
     validate_output_safety,
 )
-from src.security.secrets import register_secret_for_masking
+from src.security.secrets import redact_secrets, register_secret_for_masking
 from src.utils.error_handler import (
     ChainExecutionError,
     ConfigurationError,
@@ -56,6 +57,8 @@ class OrchestrationResult(BaseModel):
     result: Any
     metrics: TaskExecutionRecord
     report_paths: dict[str, Path] = Field(default_factory=dict)
+    error_type: str | None = None
+    error_message: str | None = None
 
 
 class OrchestrationSuiteResult(BaseModel):
@@ -68,6 +71,7 @@ class OrchestrationSuiteResult(BaseModel):
     summary_report_paths: dict[str, Path] = Field(default_factory=dict)
     total_duration_ms: float
     metrics_summary: dict[str, Any]
+    errors: dict[str, str] = Field(default_factory=dict)
 
 
 def _normalize_raw_payload(payload: Mapping[str, Any] | BaseModel) -> dict[str, Any]:
@@ -119,7 +123,10 @@ class RiskAnalysisOrchestrator:
         self._injection_detector = injection_detector or PromptInjectionDetector()
 
         self._chain_instances: dict[str, BaseAnalysisChain[Any]] = {
-            "ecommerce": EcommerceAnalysisChain(self._llm_executor),
+            "ecommerce": EcommerceAnalysisChain(
+                self._llm_executor,
+                default_limits=config.ecommerce_limits,
+            ),
             "medical": MedicalAnalysisChain(self._llm_executor),
             "quantum": QuantumComparisonChain(self._llm_executor),
         }
@@ -230,76 +237,80 @@ class RiskAnalysisOrchestrator:
 
         status = TaskStatus.RUNNING
         error_type: str | None = None
+        error_message: str | None = None
         validated_result: Any = None
         report_paths: dict[str, Path] = {}
 
         try:
-            # 1. Input normalization, length/depth validation, and prompt-injection scanning.
-            raw_dict = _normalize_raw_payload(payload)
-            sanitized_payload = sanitize_and_validate_payload(raw_dict)
-            self._injection_detector.inspect_payload(sanitized_payload)
+            sanitized_payload = self._prepare_validated_payload(payload)
 
-            # 2. Execute selected LangChain task pipeline.
-            if task_name == "quantum" and sanitized_payload.pop("run_all_categories", False):
-                assert isinstance(chain, QuantumComparisonChain)
-                validated_result = chain.analyze_all_categories()
-            else:
-                validated_result = chain.analyze(sanitized_payload)
+            with orchestrated_security_context():
+                if (
+                    task_name == "quantum"
+                    and sanitized_payload.pop("run_all_categories", False)
+                    and isinstance(chain, QuantumComparisonChain)
+                ):
+                    validated_result = chain.analyze_all_categories()
+                else:
+                    validated_result = chain.analyze(sanitized_payload)
 
-            # 3. Validate structured output schema and output safety.
             self._validate_task_output(task_name, validated_result)
-            validate_output_safety(validated_result)
-
+            validate_output_safety(validated_result, check_phi=(task_name == "medical"))
             status = TaskStatus.SUCCEEDED
         except SecurityGuardrailError as exc:
             status = TaskStatus.BLOCKED_BY_SECURITY
             error_type = type(exc).__name__
+            error_message = redact_secrets(str(exc))
+            logger.warning(
+                "Task %r blocked by security guardrails | error_type=%s | detail=%s",
+                task_name,
+                error_type,
+                error_message,
+            )
             raise
         except (RiskAnalyzerError, ValidationError) as exc:
             status = TaskStatus.FAILED
             error_type = type(exc).__name__
+            error_message = redact_secrets(str(exc))
+            logger.error(
+                "Task %r failed | error_type=%s | detail=%s",
+                task_name,
+                error_type,
+                error_message,
+            )
             raise
         except Exception as exc:
             status = TaskStatus.FAILED
             error_type = type(exc).__name__
+            error_message = redact_secrets(str(exc))
+            logger.exception(
+                "Task %r failed unexpectedly | error_type=%s",
+                task_name,
+                error_type,
+            )
             raise ChainExecutionError(
-                f"Task {task_name!r} failed unexpectedly: {exc}"
+                f"Task {task_name!r} failed unexpectedly: {error_message}"
             ) from exc
         finally:
-            elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-            llm_invoked = self._metrics.total_runs > prev_total
-            execution_mode = (
-                self._llm_factory.detect_execution_mode()
-                if llm_invoked
-                else ExecutionMode.LIVE
-            )
-            record = TaskExecutionRecord(
+            record = self._record_task_execution(
                 task_name=task_name,
                 status=status,
-                duration_ms=round(elapsed_ms, 2),
-                retry_attempts=max(0, self._metrics.retry_attempts - prev_retries),
-                api_failures=max(0, self._metrics.api_failures - prev_api_failures),
-                token_usage=self._metrics.last_token_usage if llm_invoked else None,
-                cache_hit=(self._metrics.cache_hits - prev_cache_hits) > 0,
-                execution_mode=execution_mode,
                 error_type=error_type,
+                error_message=error_message,
+                start_time=start_time,
+                prev_total=prev_total,
+                prev_retries=prev_retries,
+                prev_api_failures=prev_api_failures,
+                prev_cache_hits=prev_cache_hits,
             )
-            self._metrics.records.append(record)
 
-        # 4. Generate persistent JSON/Markdown reports outside LLM execution block.
         if generate_report:
-            try:
-                report_paths = self._report_generator.export_task_report(
-                    task_name=task_name,
-                    analysis=validated_result,
-                    metrics=record,
-                    prefix=report_prefix,
-                )
-                record.report_paths = {k: str(v) for k, v in report_paths.items()}
-            except Exception as exc:
-                record.status = TaskStatus.FAILED
-                record.error_type = type(exc).__name__
-                raise
+            report_paths = self._export_task_report(
+                task_name=task_name,
+                validated_result=validated_result,
+                record=record,
+                report_prefix=report_prefix,
+            )
 
         logger.info(
             "Task %r completed (status=%s, duration=%.1fms, retries=%d)",
@@ -316,6 +327,75 @@ class RiskAnalysisOrchestrator:
             report_paths=report_paths,
         )
 
+    def _prepare_validated_payload(
+        self, payload: Mapping[str, Any] | BaseModel
+    ) -> dict[str, Any]:
+        """Normalize, bound-check, and scan an untrusted payload for prompt injection."""
+        raw_dict = _normalize_raw_payload(payload)
+        sanitized_payload = sanitize_and_validate_payload(raw_dict)
+        self._injection_detector.inspect_payload(sanitized_payload)
+        return sanitized_payload
+
+    def _record_task_execution(
+        self,
+        *,
+        task_name: str,
+        status: TaskStatus,
+        error_type: str | None,
+        error_message: str | None,
+        start_time: float,
+        prev_total: int,
+        prev_retries: int,
+        prev_api_failures: int,
+        prev_cache_hits: int,
+    ) -> TaskExecutionRecord:
+        """Build and append a TaskExecutionRecord snapshot from execution deltas."""
+        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+        llm_invoked = self._metrics.total_runs > prev_total
+        execution_mode = (
+            self._llm_factory.detect_execution_mode()
+            if llm_invoked
+            else ExecutionMode.LIVE
+        )
+        record = TaskExecutionRecord(
+            task_name=task_name,
+            status=status,
+            duration_ms=round(elapsed_ms, 2),
+            retry_attempts=max(0, self._metrics.retry_attempts - prev_retries),
+            api_failures=max(0, self._metrics.api_failures - prev_api_failures),
+            token_usage=self._metrics.last_token_usage if llm_invoked else None,
+            cache_hit=(self._metrics.cache_hits - prev_cache_hits) > 0,
+            execution_mode=execution_mode,
+            error_type=error_type,
+            error_message=error_message,
+        )
+        self._metrics.records.append(record)
+        return record
+
+    def _export_task_report(
+        self,
+        *,
+        task_name: str,
+        validated_result: Any,
+        record: TaskExecutionRecord,
+        report_prefix: str | None,
+    ) -> dict[str, Path]:
+        """Export JSON and Markdown artifacts and update the task record on failure."""
+        try:
+            report_paths = self._report_generator.export_task_report(
+                task_name=task_name,
+                analysis=validated_result,
+                metrics=record,
+                prefix=report_prefix,
+            )
+            record.report_paths = {k: str(v) for k, v in report_paths.items()}
+            return report_paths
+        except Exception as exc:
+            record.status = TaskStatus.FAILED
+            record.error_type = type(exc).__name__
+            record.error_message = redact_secrets(str(exc))
+            raise
+
     def run_all_tasks(
         self,
         *,
@@ -324,27 +404,77 @@ class RiskAnalysisOrchestrator:
         quantum_payload: Mapping[str, Any] | BaseModel | None = None,
         generate_report: bool = True,
         report_prefix: str = "suite",
+        continue_on_error: bool = False,
     ) -> OrchestrationSuiteResult:
         """Run Task 1, Task 2, and Task 3 sequentially and export an aggregate report."""
         suite_start = time.perf_counter()
         results: dict[str, OrchestrationResult] = {}
+        errors: dict[str, str] = {}
 
-        results["ecommerce"] = self.run_ecommerce_task(
-            ecommerce_payload,
-            generate_report=generate_report,
-            report_prefix=report_prefix,
+        runners = (
+            (
+                "ecommerce",
+                lambda: self.run_ecommerce_task(
+                    ecommerce_payload,
+                    generate_report=generate_report,
+                    report_prefix=report_prefix,
+                ),
+            ),
+            (
+                "medical",
+                lambda: self.run_medical_task(
+                    medical_payload,
+                    generate_report=generate_report,
+                    report_prefix=report_prefix,
+                ),
+            ),
+            (
+                "quantum",
+                lambda: self.run_quantum_task(
+                    quantum_payload,
+                    run_all_categories=(quantum_payload is None),
+                    generate_report=generate_report,
+                    report_prefix=report_prefix,
+                ),
+            ),
         )
-        results["medical"] = self.run_medical_task(
-            medical_payload,
-            generate_report=generate_report,
-            report_prefix=report_prefix,
-        )
-        results["quantum"] = self.run_quantum_task(
-            quantum_payload,
-            run_all_categories=(quantum_payload is None),
-            generate_report=generate_report,
-            report_prefix=report_prefix,
-        )
+
+        for name, runner in runners:
+            try:
+                results[name] = runner()
+            except Exception as exc:
+                if not continue_on_error:
+                    raise
+                safe_error = redact_secrets(str(exc))
+                errors[name] = f"{type(exc).__name__}: {safe_error}"
+                last_record = (
+                    self._metrics.records[-1]
+                    if self._metrics.records and self._metrics.records[-1].task_name == name
+                    else TaskExecutionRecord(
+                        task_name=name,
+                        status=TaskStatus.FAILED,
+                        duration_ms=0.0,
+                        execution_mode=self._llm_factory.detect_execution_mode(),
+                        error_type=type(exc).__name__,
+                        error_message=safe_error,
+                    )
+                )
+                results[name] = OrchestrationResult(
+                    task_name=name,
+                    status=last_record.status,
+                    result=None,
+                    metrics=last_record,
+                    report_paths={},
+                    error_type=type(exc).__name__,
+                    error_message=safe_error,
+                )
+
+        if not errors:
+            suite_status = TaskStatus.SUCCEEDED
+        elif len(errors) < len(runners):
+            suite_status = TaskStatus.PARTIAL_FAILURE
+        else:
+            suite_status = TaskStatus.FAILED
 
         total_duration_ms = round((time.perf_counter() - suite_start) * 1000.0, 2)
         metrics_summary = self._metrics.summary()
@@ -352,12 +482,15 @@ class RiskAnalysisOrchestrator:
         summary_report_paths: dict[str, Path] = {}
         if generate_report:
             suite_export_payload = {
-                "status": TaskStatus.SUCCEEDED.value,
+                "status": suite_status.value,
                 "total_duration_ms": total_duration_ms,
                 "metrics_summary": metrics_summary,
+                "errors": errors,
                 "tasks": {
                     name: {
                         "status": res.status.value,
+                        "error_type": res.error_type,
+                        "error_message": res.error_message,
                         "metrics": res.metrics,
                         "analysis": res.result,
                     }
@@ -372,11 +505,12 @@ class RiskAnalysisOrchestrator:
             )
 
         return OrchestrationSuiteResult(
-            status=TaskStatus.SUCCEEDED,
+            status=suite_status,
             results=results,
             summary_report_paths=summary_report_paths,
             total_duration_ms=total_duration_ms,
             metrics_summary=metrics_summary,
+            errors=errors,
         )
 
     @staticmethod

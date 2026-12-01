@@ -285,13 +285,13 @@ def test_phi_redaction_and_audit_logging_on_valid_analysis(
     """PHI identifiers are scrubbed before inference and structured audit logs are emitted."""
     sample_text = (
         "Summarize chart for MRN-998877, SSN 123-45-6789, DOB: 1980-05-14, "
-        "contact patient@example.com or 555-123-4567."
+        "contact patient@example.com or (555) 123-4567."
     )
     scrubbed = sanitize_patient_text(sample_text)
     assert "123-45-6789" not in scrubbed
     assert "MRN-998877" not in scrubbed
     assert "patient@example.com" not in scrubbed
-    assert "555-123-4567" not in scrubbed
+    assert "555" not in scrubbed
     assert "[REDACTED_PHI]" in scrubbed
 
     factory, executor = _make_executor()
@@ -392,3 +392,43 @@ def test_emergency_escalation_logic_elevates_severity_and_adds_protocols(
         "emergency medical services" in item.lower()
         for item in result.emergency_escalation_requirements
     )
+    assert result.autonomous_high_risk_decisions_prohibited is True
+    assert result.administrative_automation_scope
+    assert result.clinical_decision_making_boundaries
+    assert result.patient_privacy_protections
+
+
+def test_medical_model_input_phi_output_scrubbing_and_disclaimer_fallback() -> None:
+    """Direct MedicalTaskInput, medication elevation, disclaimer fallback, and output PHI scrubbing work."""
+    factory, executor = _make_executor()
+    chain = MedicalAnalysisChain(executor=executor)
+    chat_model = factory.get_chat_model()
+
+    task_model = MedicalTaskInput(
+        task_name="Prescription Interaction Check",
+        clinical_domain="pharmacology",
+        task_description="Check outpatient prescriptions for drug-drug interactions before sign-off.",
+        involves_medication_workflow=True,
+    )
+    llm_payload = _valid_medical_payload(
+        task_name="Chart for Patient: John Smith (SSN 123-45-6789)",
+        risk_severity="low",
+    )
+    llm_payload["uncertainty_warning"] = "Probabilistic decision support output requiring review."
+
+    with patch.object(
+        chat_model.client.models,
+        "generate_content",
+        MagicMock(return_value=_make_genai_response(llm_payload)),
+    ):
+        result = chain.analyze(task_model)
+
+    assert result.risk_severity == MedicalRiskSeverity.HIGH
+    assert "diagnosis" in result.uncertainty_warning.lower()
+    assert "123-45-6789" not in result.task_name
+    assert "John Smith" not in result.task_name
+    assert "[REDACTED_PHI]" in result.task_name
+    assert any("pharmacist verification" in req.lower() for req in result.doctor_approval_requirements)
+
+    with pytest.raises(TypeError):
+        chain.analyze("invalid_string_payload")  # type: ignore[arg-type]

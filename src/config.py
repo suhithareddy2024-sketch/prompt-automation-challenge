@@ -10,8 +10,18 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
+from src.schemas.ecommerce import EcommerceTransactionLimits
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_PLACEHOLDER_KEYS = {"", "your_gemini_api_key_here", "changeme"}
+_PLACEHOLDER_KEYS = frozenset(
+    {
+        "",
+        "your_gemini_api_key_here",
+        "your_actual_api_key_here",
+        "your_actual_gemini_api_key",
+        "changeme",
+    }
+)
 
 
 class GeminiConfig(BaseModel):
@@ -122,6 +132,9 @@ class AppConfig(BaseModel):
     )
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    ecommerce_limits: EcommerceTransactionLimits = Field(
+        default_factory=EcommerceTransactionLimits
+    )
 
     @field_validator("environment", mode="before")
     @classmethod
@@ -140,7 +153,10 @@ def _resolve_path(raw_value: str | None, default: Path) -> Path:
     """Resolve relative paths against PROJECT_ROOT for deterministic behavior."""
     if not raw_value or not raw_value.strip():
         return default
-    candidate = Path(raw_value.strip())
+    cleaned = raw_value.strip()
+    if "\x00" in cleaned:
+        raise ValueError("Configured path must not contain null bytes.")
+    candidate = Path(cleaned)
     return candidate if candidate.is_absolute() else PROJECT_ROOT / candidate
 
 
@@ -164,6 +180,8 @@ def load_config(env_file: Path | None = None) -> AppConfig:
     """Load and validate application configuration from environment variables."""
     target_env = env_file if env_file is not None else PROJECT_ROOT / ".env"
     if target_env.exists():
+        if target_env.is_symlink() or target_env.is_dir():
+            raise ValueError(f"Invalid .env path: {target_env}")
         load_dotenv(dotenv_path=target_env, override=False)
 
     raw_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -180,6 +198,10 @@ def load_config(env_file: Path | None = None) -> AppConfig:
         timeout_seconds=_parse_int("GEMINI_TIMEOUT_SECONDS", "60"),
         max_retries=_parse_int("GEMINI_MAX_RETRIES", "3"),
     )
+    if gemini_config.is_api_key_configured and gemini_config.api_key is not None:
+        from src.security.secrets import register_secret_for_masking
+
+        register_secret_for_masking(gemini_config.api_key.get_secret_value())
 
     logging_config = LoggingConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -193,14 +215,21 @@ def load_config(env_file: Path | None = None) -> AppConfig:
         output_dir=output_dir,
         gemini=gemini_config,
         logging=logging_config,
+        ecommerce_limits=EcommerceTransactionLimits.from_env(),
     )
 
 
 def validate_environment(config: AppConfig, *, require_api_key: bool = False) -> None:
     """Validate runtime environment paths and credentials prior to task execution."""
+    if config.output_dir.is_symlink():
+        raise ValueError(f"Configured output_dir cannot be a symbolic link: {config.output_dir}")
     if config.output_dir.exists() and not config.output_dir.is_dir():
         raise ValueError(
             f"Configured output_dir exists and is not a directory: {config.output_dir}"
+        )
+    if config.logging.log_dir.is_symlink():
+        raise ValueError(
+            f"Configured log_dir cannot be a symbolic link: {config.logging.log_dir}"
         )
     if require_api_key:
         config.gemini.require_api_key()

@@ -13,13 +13,15 @@ from src.orchestrator import RiskAnalysisOrchestrator
 from src.security.secrets import register_secret_for_masking
 from src.utils.error_handler import RiskAnalyzerError
 from src.utils.logger import setup_logging
+from src.utils.metrics import TaskStatus
 
 _DEFAULT_ECOMMERCE_PAYLOAD = {
-    "task_name": "E-commerce Refund & Pricing Automation",
+    "task_name": "E-commerce Order, Inventory, Payment & Refund Automation",
     "workflow_category": "refund_processing",
     "task_description": (
-        "Evaluate AI automation for refund triage, customer support, inventory forecasting, "
-        "dynamic pricing, and fraud screening under configurable transaction limits."
+        "Evaluate risk-based AI automation across low-risk workflows (product recommendations, "
+        "catalog tagging) and medium-risk workflows (order processing, inventory management, "
+        "refund processing, fraud detection, payment verification) with human approval mechanisms."
     ),
     "estimated_transaction_value": 120.0,
     "proposed_price_change_pct": 15.0,
@@ -27,11 +29,13 @@ _DEFAULT_ECOMMERCE_PAYLOAD = {
 }
 
 _DEFAULT_MEDICAL_PAYLOAD = {
-    "task_name": "Clinical Documentation & Monitoring Decision Support",
+    "task_name": "Clinical Decision Support, Scheduling & Emergency Monitoring",
     "clinical_domain": "general_medicine",
     "task_description": (
-        "Evaluate AI decision-support automation for medical record summarization, "
-        "medication interaction alerts, and patient monitoring with doctor-in-the-loop oversight."
+        "Evaluate AI automation across administrative workflows (appointment scheduling, "
+        "patient data management) and clinical decision-support workflows (medical report "
+        "summarization, clinical decision support, prescription-related checks, emergency detection) "
+        "with doctor-in-the-loop approval and strict patient privacy protection."
     ),
     "involves_diagnosis_support": True,
     "involves_medication_workflow": True,
@@ -71,8 +75,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if config.gemini.is_api_key_configured and config.gemini.api_key is not None:
         register_secret_for_masking(config.gemini.api_key.get_secret_value())
 
-    logger = setup_logging(config.logging)
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        logger = setup_logging(config.logging)
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"Filesystem initialization error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 1
 
     logger.info("Starting %s (env=%s)", config.app_name, config.environment)
     logger.info(
@@ -107,13 +115,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.task == "quantum":
             orchestrator.run_quantum_task(run_all_categories=True, report_prefix=args.prefix)
         elif args.task == "all":
-            orchestrator.run_all_tasks(
+            suite = orchestrator.run_all_tasks(
                 ecommerce_payload=_DEFAULT_ECOMMERCE_PAYLOAD,
                 medical_payload=_DEFAULT_MEDICAL_PAYLOAD,
                 report_prefix=args.prefix,
+                continue_on_error=True,
             )
-    except (RiskAnalyzerError, ValidationError, ValueError) as exc:
-        logger.error("Execution failed: %s", exc)
+            if suite.status != TaskStatus.SUCCEEDED:
+                logger.error(
+                    "Suite completed with status=%s | failed_tasks=%s",
+                    suite.status.value,
+                    ", ".join(suite.errors.keys()) or "unknown",
+                )
+                return 1
+    except KeyboardInterrupt:
+        logger.warning("Execution interrupted by user.")
+        return 130
+    except (RiskAnalyzerError, ValidationError, ValueError, OSError) as exc:
+        logger.error("Execution failed | error_type=%s | detail=%s", type(exc).__name__, exc)
+        return 1
+    except Exception as exc:
+        logger.exception("Unexpected fatal error | error_type=%s", type(exc).__name__)
         return 1
 
     return 0

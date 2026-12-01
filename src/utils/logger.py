@@ -5,9 +5,12 @@ from __future__ import annotations
 import logging
 import sys
 from logging.handlers import RotatingFileHandler
+from typing import TYPE_CHECKING
 
-from src.config import LoggingConfig
-from src.security.secrets import SecretMaskingFilter
+from src.security.secrets import RedactingFormatter, SecretMaskingFilter
+
+if TYPE_CHECKING:
+    from src.config import LoggingConfig
 
 _DEFAULT_LOGGER_NAME = "risk_analyzer"
 _LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
@@ -31,7 +34,11 @@ def setup_logging(
         logger.removeHandler(existing_handler)
         existing_handler.close()
 
-    formatter = logging.Formatter(fmt=_LOG_FORMAT, datefmt=_DATE_FORMAT)
+    formatter = RedactingFormatter(
+        fmt=_LOG_FORMAT,
+        datefmt=_DATE_FORMAT,
+        redact_patient_data=True,
+    )
     secret_filter = SecretMaskingFilter()
 
     console_handler = logging.StreamHandler(stream=sys.stdout)

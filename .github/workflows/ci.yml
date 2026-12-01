@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test & Security Checks (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Hygiene & secret scan
+        run: |
+          python -c "
+          import pathlib, re, sys
+          root = pathlib.Path('.')
+          if (root / '.env').exists():
+              print('ERROR: .env must not be committed!', file=sys.stderr)
+              sys.exit(1)
+          pattern = re.compile(r'AIza[0-9A-Za-z_-]{20,}')
+          for path in root.rglob('*'):
+              if path.is_file() and '.git' not in path.parts and '.venv' not in path.parts and 'tests' not in path.parts:
+                  try:
+                      text = path.read_text(encoding='utf-8')
+                  except UnicodeDecodeError:
+                      continue
+                  if pattern.search(text):
+                      print(f'ERROR: Potential Google API key found in {path}', file=sys.stderr)
+                      sys.exit(1)
+          print('Secret hygiene scan passed.')
+          "
+
+      - name: Compile Python modules
+        run: python -m compileall -q src tests main.py
+
+      - name: Run full Pytest suite
+        run: pytest -v
+
+      - name: Smoke-test CLI readiness without .env
+        run: python main.py
+
+      - name: Validate JSON submission outputs (if present)
+        run: |
+          python -c "
+          import json, pathlib
+          files = list(pathlib.Path('.').glob('outputs/*.json')) + list(pathlib.Path('.').glob('output/*.json'))
+          for f in files:
+              json.loads(f.read_text(encoding='utf-8'))
+          print(f'Validated {len(files)} JSON output artifact(s).')
+          "

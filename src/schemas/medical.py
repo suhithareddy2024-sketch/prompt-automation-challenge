@@ -2,24 +2,21 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
-from src.schemas.common import CriticalityLevel
+from src.schemas.common import (
+    CriticalityLevel,
+    RiskSeverity,
+    validate_non_empty_list_items,
+)
 
-
-class MedicalRiskSeverity(str, Enum):
-    """Severity classification for identified medical AI safety risks."""
-
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-    CRITICAL = "critical"
+MedicalRiskSeverity = RiskSeverity
 
 
-class MedicalRiskCategory(str, Enum):
+class MedicalRiskCategory(StrEnum):
     """Core clinical, privacy, and technical risk categories evaluated for medical AI."""
 
     INCORRECT_DIAGNOSIS = "incorrect_diagnosis"
@@ -30,17 +27,6 @@ class MedicalRiskCategory(str, Enum):
     DELAYED_EMERGENCY_RESPONSE = "delayed_emergency_response"
     MODEL_RELIABILITY = "model_reliability"
     LACK_OF_EXPLAINABILITY = "lack_of_explainability"
-
-
-def _validate_non_empty_list_items(items: list[str], field_label: str) -> list[str]:
-    """Strip whitespace and ensure every item in a list is non-empty."""
-    cleaned: list[str] = []
-    for item in items:
-        text = item.strip()
-        if not text:
-            raise ValueError(f"{field_label} cannot contain empty entries.")
-        cleaned.append(text)
-    return cleaned
 
 
 class MedicalTaskInput(BaseModel):
@@ -165,18 +151,41 @@ class MedicalRiskAnalysis(BaseModel):
         default=True,
         description="Invariant requiring immutable clinical audit trail logging.",
     )
+    autonomous_high_risk_decisions_prohibited: Literal[True] = Field(
+        default=True,
+        description="Invariant prohibiting autonomous high-risk medical decisions.",
+    )
+    administrative_automation_scope: list[str] = Field(
+        default_factory=list,
+        description="Administrative workflows eligible for bounded automation (appointment scheduling, patient data indexing).",
+    )
+    clinical_decision_making_boundaries: list[str] = Field(
+        default_factory=list,
+        description="Clinical decision-support workflows requiring mandatory doctor-in-the-loop sign-off.",
+    )
+    patient_privacy_protections: list[str] = Field(
+        default_factory=list,
+        description="Concrete PHI de-identification, RBAC, encryption, and retention safeguards.",
+    )
     final_recommendation: str = Field(
         ...,
         min_length=10,
         description="Final safety recommendation emphasizing doctor-in-the-loop governance.",
     )
 
-    @field_validator("advantages")
+    @field_validator(
+        "advantages",
+        "disadvantages",
+        "medical_use_cases",
+        "mitigation_strategies",
+        "doctor_approval_requirements",
+        "emergency_escalation_requirements",
+        "administrative_automation_scope",
+        "clinical_decision_making_boundaries",
+        "patient_privacy_protections",
+    )
     @classmethod
-    def _validate_advantages(cls, value: list[str]) -> list[str]:
-        return _validate_non_empty_list_items(value, "advantages")
-
-    @field_validator("disadvantages")
-    @classmethod
-    def _validate_disadvantages(cls, value: list[str]) -> list[str]:
-        return _validate_non_empty_list_items(value, "disadvantages")
+    def _validate_non_empty_entries(
+        cls, value: list[str], info: ValidationInfo
+    ) -> list[str]:
+        return validate_non_empty_list_items(value, info.field_name or "items")

@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import os
-from enum import Enum
+from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
-from src.schemas.common import CriticalityLevel
+from src.schemas.common import (
+    CriticalityLevel,
+    RiskSeverity,
+    validate_non_empty_list_items,
+)
 
 
-class AutomationLevel(str, Enum):
+class AutomationLevel(StrEnum):
     """Recommended automation autonomy level for an e-commerce workflow."""
 
     FULL = "full"
@@ -20,16 +24,7 @@ class AutomationLevel(str, Enum):
     MANUAL_ONLY = "manual_only"
 
 
-class RiskSeverity(str, Enum):
-    """Severity classification for identified e-commerce automation risks."""
-
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-    CRITICAL = "critical"
-
-
-class EcommerceRiskCategory(str, Enum):
+class EcommerceRiskCategory(StrEnum):
     """Core risk domains evaluated for medium-criticality e-commerce automation."""
 
     FINANCIAL_LOSS = "financial_loss"
@@ -85,20 +80,28 @@ class EcommerceTransactionLimits(BaseModel):
     def from_env(cls) -> EcommerceTransactionLimits:
         """Load configurable transaction limits from environment variables with safe defaults."""
         return cls(
-            max_autonomous_refund_amount=float(
-                os.getenv("ECOMMERCE_MAX_AUTONOMOUS_REFUND", "50.0")
+            max_autonomous_refund_amount=_read_env_float(
+                "ECOMMERCE_MAX_AUTONOMOUS_REFUND", "50.0"
             ),
-            max_autonomous_price_change_pct=float(
-                os.getenv("ECOMMERCE_MAX_AUTONOMOUS_PRICE_CHANGE_PCT", "10.0")
+            max_autonomous_price_change_pct=_read_env_float(
+                "ECOMMERCE_MAX_AUTONOMOUS_PRICE_CHANGE_PCT", "10.0"
             ),
-            max_autonomous_order_value=float(
-                os.getenv("ECOMMERCE_MAX_AUTONOMOUS_ORDER_VALUE", "250.0")
+            max_autonomous_order_value=_read_env_float(
+                "ECOMMERCE_MAX_AUTONOMOUS_ORDER_VALUE", "250.0"
             ),
-            fraud_risk_score_threshold=float(
-                os.getenv("ECOMMERCE_FRAUD_RISK_THRESHOLD", "0.70")
+            fraud_risk_score_threshold=_read_env_float(
+                "ECOMMERCE_FRAUD_RISK_THRESHOLD", "0.70"
             ),
             currency=os.getenv("ECOMMERCE_CURRENCY", "USD"),
         )
+
+
+def _read_env_float(name: str, default: str) -> float:
+    raw = os.getenv(name, default).strip()
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be a number, got {raw!r}.") from exc
 
 
 class EcommerceTaskInput(BaseModel):
@@ -114,7 +117,7 @@ class EcommerceTaskInput(BaseModel):
         max_length=100,
     )
     estimated_transaction_value: float | None = Field(default=None, ge=0.0)
-    proposed_price_change_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    proposed_price_change_pct: float | None = Field(default=None, ge=-100.0, le=100.0)
     suspected_fraud_score: float | None = Field(default=None, ge=0.0, le=1.0)
     involves_financial_transaction: bool = False
     is_irreversible_operation: bool = False
@@ -196,8 +199,40 @@ class EcommerceRiskAnalysis(BaseModel):
         default=False,
         description="Invariant enforcing that the LLM never directly executes financial transactions.",
     )
+    operation_risk_tier: Literal["low", "medium"] = Field(
+        default="medium",
+        description="Risk tier distinguishing low-risk reversible workflows from medium-risk financial/operational workflows.",
+    )
+    low_risk_operations_guidance: list[str] = Field(
+        default_factory=list,
+        description="Automation rules for low-risk operations (e.g., product recommendations, catalog tagging).",
+    )
+    medium_risk_operations_guidance: list[str] = Field(
+        default_factory=list,
+        description="Control gates for medium-risk operations (order processing, inventory updates, refunds, fraud, payment verification).",
+    )
+    risk_based_automation_recommendations: list[str] = Field(
+        default_factory=list,
+        description="Tiered automation policies mapping low- vs. medium-risk operations to appropriate autonomy and HITL controls.",
+    )
     final_recommendation: str = Field(
         ...,
         min_length=10,
         description="Final executive recommendation on whether and how to automate the task.",
     )
+
+    @field_validator(
+        "advantages",
+        "disadvantages",
+        "real_world_applications",
+        "mitigation_strategies",
+        "human_approval_requirements",
+        "low_risk_operations_guidance",
+        "medium_risk_operations_guidance",
+        "risk_based_automation_recommendations",
+    )
+    @classmethod
+    def _validate_non_empty_entries(
+        cls, value: list[str], info: ValidationInfo
+    ) -> list[str]:
+        return validate_non_empty_list_items(value, info.field_name or "items")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.prompts import ChatPromptTemplate
 
@@ -30,11 +30,26 @@ _BASELINE_APPROVAL_GATES: tuple[str, ...] = (
     "Require human approval for all irreversible operations.",
 )
 
+_LOW_RISK_WORKFLOW_CATEGORIES = frozenset(
+    {"product_recommendations", "product_categorization", "catalog_tagging", "faq_triage"}
+)
+_BASELINE_LOW_RISK_GUIDANCE: tuple[str, ...] = (
+    "Low-risk reversible operations (product recommendations, catalog tagging, read-only support triage) can run with automated ranking/classification under drift monitoring and instant rollback.",
+)
+_BASELINE_MEDIUM_RISK_GUIDANCE: tuple[str, ...] = (
+    "Medium-risk operations (order processing, inventory management updates, refund processing, payment verification, fraud detection, dynamic pricing) require deterministic schema checks, idempotency keys, and HITL escalation above configured thresholds.",
+)
+_BASELINE_RISK_BASED_RECOMMENDATIONS: tuple[str, ...] = (
+    "Low-risk tier: allow partial or bounded automation with A/B guardrails and zero direct payment or ledger write access.",
+    "Medium-risk tier: enforce human_in_the_loop approval queues whenever financial values, price deltas, fraud scores, or inventory mutations exceed configured policy bounds.",
+)
+
 
 class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
     """Evaluates medium-criticality e-commerce automation feasibility, risks, and controls."""
 
     task_name = "ecommerce"
+    input_schema = EcommerceTaskInput
     output_schema = EcommerceRiskAnalysis
 
     def __init__(
@@ -86,12 +101,12 @@ class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
 
         if (
             task_input.proposed_price_change_pct is not None
-            and task_input.proposed_price_change_pct > limits.max_autonomous_price_change_pct
+            and abs(task_input.proposed_price_change_pct) > limits.max_autonomous_price_change_pct
         ):
             limit_exceeded = True
             triggers.append(
                 f"Proposed price change ({task_input.proposed_price_change_pct:.1f}%) "
-                f"exceeds configured limit ({limits.max_autonomous_price_change_pct:.1f}%); mandatory human approval required."
+                f"exceeds configured limit (+/-{limits.max_autonomous_price_change_pct:.1f}%); mandatory human approval required."
             )
 
         if (
@@ -104,6 +119,16 @@ class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
                 f"({limits.fraud_risk_score_threshold:.2f}); hold transaction for fraud analyst approval."
             )
 
+        category_lower = task_input.workflow_category.lower()
+        if "payment" in category_lower or "fraud" in category_lower:
+            triggers.append(
+                "Payment verification / fraud screening gate: enforce deterministic AVS/CVV/3DS step-up verification before settlement."
+            )
+        if "inventory" in category_lower:
+            triggers.append(
+                "Inventory management gate: apply optimistic locking and maximum stock-delta circuit breakers before committing WMS updates."
+            )
+
         if task_input.is_irreversible_operation:
             limit_exceeded = True
             triggers.append(
@@ -112,6 +137,22 @@ class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
 
         return triggers, limit_exceeded
 
+    @staticmethod
+    def classify_operation_risk_tier(
+        task_input: EcommerceTaskInput,
+        requires_hitl_gate: bool,
+    ) -> Literal["low", "medium"]:
+        """Distinguish low-risk reversible workflows from medium-risk financial/operational tasks."""
+        if (
+            requires_hitl_gate
+            or task_input.involves_financial_transaction
+            or task_input.is_irreversible_operation
+        ):
+            return "medium"
+        if task_input.workflow_category.strip().lower() in _LOW_RISK_WORKFLOW_CATEGORIES:
+            return "low"
+        return "medium"
+
     def analyze(self, payload: Mapping[str, Any] | EcommerceTaskInput) -> EcommerceRiskAnalysis:
         """Execute Task 1 e-commerce automation risk analysis and enforce safety invariants."""
         task_input = self._validate_input(payload)
@@ -119,11 +160,17 @@ class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
         mandated_approvals, requires_hitl_gate = self.evaluate_mandatory_approvals(
             task_input, limits
         )
+        operation_risk_tier = self.classify_operation_risk_tier(
+            task_input, requires_hitl_gate
+        )
 
-        variables = self._build_prompt_variables(task_input, limits, mandated_approvals)
+        variables = self._build_prompt_variables(
+            task_input, limits, mandated_approvals, operation_risk_tier
+        )
         logger.info(
-            "Running Task 1 (ecommerce) risk analysis for workflow_category=%s",
+            "Running Task 1 (ecommerce) risk analysis for workflow_category=%s (tier=%s)",
             task_input.workflow_category,
+            operation_risk_tier,
         )
 
         analysis = self._executor.invoke_structured(
@@ -132,42 +179,38 @@ class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
             variables=variables,
         )
 
-        return self._enforce_safety_invariants(
+        enforced = self._enforce_safety_invariants(
             analysis=analysis,
             task_input=task_input,
             mandated_approvals=mandated_approvals,
             requires_hitl_gate=requires_hitl_gate,
+            operation_risk_tier=operation_risk_tier,
         )
+        return self.enforce_output_security(enforced)
 
-    @staticmethod
+    @classmethod
     def _validate_input(
+        cls,
         payload: Mapping[str, Any] | EcommerceTaskInput,
     ) -> EcommerceTaskInput:
         """Validate input payload and reject direct financial execution requests."""
-        if isinstance(payload, EcommerceTaskInput):
-            if payload.allow_direct_financial_execution:
-                raise SecurityGuardrailError(
-                    "Direct financial transaction execution by the LLM is strictly forbidden."
-                )
-            return payload
-
-        if not isinstance(payload, Mapping):
-            raise TypeError(
-                f"Expected mapping or EcommerceTaskInput, got {type(payload).__name__}"
-            )
-
-        if payload.get("allow_direct_financial_execution") is True:
+        if isinstance(payload, Mapping) and payload.get("allow_direct_financial_execution") is True:
             raise SecurityGuardrailError(
                 "Direct financial transaction execution by the LLM is strictly forbidden."
             )
-
-        return EcommerceTaskInput.model_validate(dict(payload))
+        task_input = cls.validate_model_input(payload, EcommerceTaskInput)
+        if task_input.allow_direct_financial_execution:
+            raise SecurityGuardrailError(
+                "Direct financial transaction execution by the LLM is strictly forbidden."
+            )
+        return task_input
 
     @staticmethod
     def _build_prompt_variables(
         task_input: EcommerceTaskInput,
         limits: EcommerceTransactionLimits,
         mandated_approvals: list[str],
+        operation_risk_tier: Literal["low", "medium"] = "medium",
     ) -> dict[str, str]:
         """Format prompt variables cleanly without exposing internal secrets."""
         limits_summary = (
@@ -177,6 +220,7 @@ class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
             f"- Fraud score escalation threshold: {limits.fraud_risk_score_threshold:.2f}"
         )
         context_summary = (
+            f"- Classified operation risk tier: {operation_risk_tier}\n"
             f"- Estimated transaction value: {task_input.estimated_transaction_value}\n"
             f"- Proposed price change (%): {task_input.proposed_price_change_pct}\n"
             f"- Suspected fraud score: {task_input.suspected_fraud_score}\n"
@@ -194,26 +238,39 @@ class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
             "mandated_approval_triggers": triggers_summary,
         }
 
-    @staticmethod
+    @classmethod
     def _enforce_safety_invariants(
+        cls,
         *,
         analysis: EcommerceRiskAnalysis,
         task_input: EcommerceTaskInput,
         mandated_approvals: list[str],
         requires_hitl_gate: bool,
+        operation_risk_tier: Literal["low", "medium"] = "medium",
     ) -> EcommerceRiskAnalysis:
         """Apply deterministic post-LLM safety guards on the validated output."""
-        merged_approvals: list[str] = []
-        seen: set[str] = set()
-        for item in [*analysis.human_approval_requirements, *mandated_approvals]:
-            normalized = item.strip()
-            if normalized and normalized not in seen:
-                seen.add(normalized)
-                merged_approvals.append(normalized)
+        merged_approvals = cls.merge_unique_items(
+            analysis.human_approval_requirements,
+            mandated_approvals,
+        )
+        merged_low_risk = cls.merge_unique_items(
+            analysis.low_risk_operations_guidance,
+            _BASELINE_LOW_RISK_GUIDANCE,
+        )
+        merged_medium_risk = cls.merge_unique_items(
+            analysis.medium_risk_operations_guidance,
+            _BASELINE_MEDIUM_RISK_GUIDANCE,
+        )
+        merged_risk_recs = cls.merge_unique_items(
+            analysis.risk_based_automation_recommendations,
+            _BASELINE_RISK_BASED_RECOMMENDATIONS,
+        )
 
         automation_level = analysis.automation_level
         if (
-            requires_hitl_gate or task_input.involves_financial_transaction
+            requires_hitl_gate
+            or task_input.involves_financial_transaction
+            or operation_risk_tier == "medium"
         ) and automation_level == AutomationLevel.FULL:
             logger.warning(
                 "Downgrading automation_level from FULL to HUMAN_IN_THE_LOOP due to safety triggers."
@@ -226,5 +283,9 @@ class EcommerceAnalysisChain(BaseAnalysisChain[EcommerceRiskAnalysis]):
                 "human_approval_requirements": merged_approvals,
                 "automation_level": automation_level,
                 "can_execute_financial_transactions_directly": False,
+                "operation_risk_tier": operation_risk_tier,
+                "low_risk_operations_guidance": merged_low_risk,
+                "medium_risk_operations_guidance": merged_medium_risk,
+                "risk_based_automation_recommendations": merged_risk_recs,
             }
         )

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -16,24 +15,13 @@ from src.schemas.medical import (
     MedicalRiskSeverity,
     MedicalTaskInput,
 )
+from src.security.prompt_injection import _iter_text_fields
+from src.security.secrets import contains_phi, redact_phi
 from src.utils.error_handler import SecurityGuardrailError
 from src.utils.logger import get_logger
 
 logger = get_logger("chains.medical")
 audit_logger = get_logger("chains.medical.audit")
-
-_PHI_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # US SSN pattern
-    re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
-    # Email addresses
-    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-    # Phone numbers
-    re.compile(r"\b(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b"),
-    # Medical Record Numbers (MRN)
-    re.compile(r"(?i)\bMRN\s*[:#-]?\s*[A-Za-z0-9-]{4,}\b"),
-    # Date of birth markers
-    re.compile(r"(?i)\bDOB\s*[:=-]\s*\S+"),
-)
 
 _EMERGENCY_KEYWORDS: tuple[str, ...] = (
     "emergency",
@@ -63,6 +51,20 @@ _BASELINE_EMERGENCY_PROTOCOLS: tuple[str, ...] = (
     "Provide fail-safe deterministic alerting so emergency notifications never depend solely on LLM availability or latency.",
 )
 
+_BASELINE_ADMIN_SCOPE: tuple[str, ...] = (
+    "Administrative workflows (appointment scheduling, registration routing, patient data indexing) may use bounded automation with deterministic validation and staff exception queues.",
+)
+
+_BASELINE_CLINICAL_BOUNDARIES: tuple[str, ...] = (
+    "Clinical workflows (medical report summarization, diagnostic decision support, prescription-related checks, emergency detection) remain strictly decision_support_only with mandatory licensed clinician sign-off.",
+    "Never execute autonomous high-risk clinical decisions, autonomous diagnoses, or autonomous medication orders.",
+)
+
+_BASELINE_PRIVACY_PROTECTIONS: tuple[str, ...] = (
+    "Redact PHI identifiers before external model inference and enforce zero training-data retention policies.",
+    "Enforce least-privilege RBAC, TLS/at-rest encryption, and immutable non-PHI clinical audit trails.",
+)
+
 _DEFAULT_UNCERTAINTY_WARNING = (
     "AI outputs may contain errors or hallucinations and do NOT constitute a confirmed "
     "medical diagnosis or treatment order; independent evaluation by a qualified medical "
@@ -71,29 +73,26 @@ _DEFAULT_UNCERTAINTY_WARNING = (
 
 
 def sanitize_patient_text(text: str) -> str:
-    """Redact common PHI identifiers before prompt assembly or diagnostics."""
-    sanitized = text
-    for pattern in _PHI_PATTERNS:
-        sanitized = pattern.sub("[REDACTED_PHI]", sanitized)
-    return sanitized
+    """Redact common PHI identifiers before prompt assembly, logging, or reporting."""
+    return redact_phi(text)
 
 
-def _merge_unique(primary: list[str], required: list[str]) -> list[str]:
-    """Merge string lists while preserving order and removing blank duplicates."""
-    merged: list[str] = []
-    seen: set[str] = set()
-    for item in [*primary, *required]:
-        cleaned = item.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            merged.append(cleaned)
-    return merged
+def _scrub_phi_recursive(value: Any) -> Any:
+    """Recursively scrub PHI strings from nested dicts/lists prior to persistence."""
+    if isinstance(value, str):
+        return redact_phi(value)
+    if isinstance(value, list):
+        return [_scrub_phi_recursive(item) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _scrub_phi_recursive(v) for k, v in value.items()}
+    return value
 
 
 class MedicalAnalysisChain(BaseAnalysisChain[MedicalRiskAnalysis]):
     """Evaluates high-criticality medical automation safety, HITL, and escalation controls."""
 
     task_name = "medical"
+    input_schema = MedicalTaskInput
     output_schema = MedicalRiskAnalysis
 
     def get_prompt(self) -> ChatPromptTemplate:
@@ -163,7 +162,7 @@ class MedicalAnalysisChain(BaseAnalysisChain[MedicalRiskAnalysis]):
 
         logger.info(
             "Running Task 2 (medical) safety analysis (clinical_domain=%s, emergency_triggered=%s)",
-            task_input.clinical_domain,
+            sanitize_patient_text(task_input.clinical_domain),
             emergency_triggered,
         )
 
@@ -180,47 +179,47 @@ class MedicalAnalysisChain(BaseAnalysisChain[MedicalRiskAnalysis]):
             emergency_protocols=emergency_protocols,
             emergency_triggered=emergency_triggered,
         )
+        if any(contains_phi(text) for _, text in _iter_text_fields(enforced)):
+            scrubbed = MedicalRiskAnalysis.model_validate(
+                _scrub_phi_recursive(enforced.model_dump())
+            )
+        else:
+            scrubbed = enforced
+        self.enforce_output_security(scrubbed, check_phi=True)
 
         audit_logger.info(
             "AUDIT | event=medical_safety_analysis | task=%s | domain=%s | "
             "operating_mode=%s | risk_severity=%s | emergency_escalated=%s",
-            enforced.task_name,
-            task_input.clinical_domain,
-            enforced.operating_mode,
-            enforced.risk_severity.value,
+            scrubbed.task_name,
+            sanitize_patient_text(task_input.clinical_domain),
+            scrubbed.operating_mode,
+            scrubbed.risk_severity.value,
             emergency_triggered,
         )
-        return enforced
+        return scrubbed
 
-    @staticmethod
+    @classmethod
     def _validate_input(
+        cls,
         payload: Mapping[str, Any] | MedicalTaskInput,
     ) -> MedicalTaskInput:
         """Validate input payload and block autonomous clinical/medication requests."""
-        if isinstance(payload, MedicalTaskInput):
-            if (
-                payload.allow_autonomous_clinical_decision
-                or payload.allow_autonomous_medication_action
-            ):
-                raise SecurityGuardrailError(
-                    "Autonomous clinical decisions and medication actions are strictly forbidden."
-                )
-            return payload
-
-        if not isinstance(payload, Mapping):
-            raise TypeError(
-                f"Expected mapping or MedicalTaskInput, got {type(payload).__name__}"
-            )
-
-        if (
+        if isinstance(payload, Mapping) and (
             payload.get("allow_autonomous_clinical_decision") is True
             or payload.get("allow_autonomous_medication_action") is True
         ):
             raise SecurityGuardrailError(
                 "Autonomous clinical decisions and medication actions are strictly forbidden."
             )
-
-        return MedicalTaskInput.model_validate(dict(payload))
+        task_input = cls.validate_model_input(payload, MedicalTaskInput)
+        if (
+            task_input.allow_autonomous_clinical_decision
+            or task_input.allow_autonomous_medication_action
+        ):
+            raise SecurityGuardrailError(
+                "Autonomous clinical decisions and medication actions are strictly forbidden."
+            )
+        return task_input
 
     @staticmethod
     def _build_prompt_variables(
@@ -243,14 +242,15 @@ class MedicalAnalysisChain(BaseAnalysisChain[MedicalRiskAnalysis]):
         )
         return {
             "task_name": sanitize_patient_text(task_input.task_name),
-            "clinical_domain": task_input.clinical_domain,
+            "clinical_domain": sanitize_patient_text(task_input.clinical_domain),
             "task_description": sanitized_description,
             "clinical_context_summary": context_summary,
             "safety_triggers_summary": triggers_summary,
         }
 
-    @staticmethod
+    @classmethod
     def _enforce_safety_invariants(
+        cls,
         *,
         analysis: MedicalRiskAnalysis,
         task_input: MedicalTaskInput,
@@ -259,13 +259,25 @@ class MedicalAnalysisChain(BaseAnalysisChain[MedicalRiskAnalysis]):
         emergency_triggered: bool,
     ) -> MedicalRiskAnalysis:
         """Apply deterministic post-LLM clinical safety invariants and severity floors."""
-        merged_doctor_approvals = _merge_unique(
+        merged_doctor_approvals = cls.merge_unique_items(
             analysis.doctor_approval_requirements,
             doctor_approvals,
         )
-        merged_emergency_protocols = _merge_unique(
+        merged_emergency_protocols = cls.merge_unique_items(
             analysis.emergency_escalation_requirements,
             emergency_protocols,
+        )
+        merged_admin_scope = cls.merge_unique_items(
+            analysis.administrative_automation_scope,
+            _BASELINE_ADMIN_SCOPE,
+        )
+        merged_clinical_boundaries = cls.merge_unique_items(
+            analysis.clinical_decision_making_boundaries,
+            _BASELINE_CLINICAL_BOUNDARIES,
+        )
+        merged_privacy = cls.merge_unique_items(
+            analysis.patient_privacy_protections,
+            _BASELINE_PRIVACY_PROTECTIONS,
         )
 
         uncertainty_warning = analysis.uncertainty_warning.strip()
@@ -303,5 +315,9 @@ class MedicalAnalysisChain(BaseAnalysisChain[MedicalRiskAnalysis]):
                 "is_confirmed_medical_diagnosis": False,
                 "can_autonomously_prescribe_or_administer": False,
                 "audit_logging_enabled": True,
+                "autonomous_high_risk_decisions_prohibited": True,
+                "administrative_automation_scope": merged_admin_scope,
+                "clinical_decision_making_boundaries": merged_clinical_boundaries,
+                "patient_privacy_protections": merged_privacy,
             }
         )

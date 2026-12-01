@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any
 
 import httpx
 from google.genai.errors import APIError, ClientError, ServerError
@@ -163,6 +163,10 @@ def classify_llm_error(exc: BaseException) -> LLMIntegrationError:
         return LLMInvalidResponseError(f"Invalid Gemini request: {detail}")
 
     if isinstance(exc, GoogleAPIError):
+        if _contains_any(detail, _AUTH_INDICATORS):
+            return LLMAuthenticationError(f"Gemini API authentication failed: {detail}")
+        if _contains_any(detail, _QUOTA_INDICATORS):
+            return LLMQuotaExhaustedError(f"Gemini API quota exhausted: {detail}")
         if _contains_any(detail, _TIMEOUT_INDICATORS):
             return LLMTimeoutError(f"Gemini API request timed out: {detail}")
         return LLMServiceError(f"Gemini upstream service error: {detail}")
@@ -175,6 +179,8 @@ def classify_llm_error(exc: BaseException) -> LLMIntegrationError:
             if _contains_any(detail, _QUOTA_INDICATORS):
                 return LLMQuotaExhaustedError(f"Gemini API quota exhausted: {detail}")
             return LLMRateLimitError(f"Gemini API rate limit reached: {detail}")
+        if code == 408 or _contains_any(detail, _TIMEOUT_INDICATORS):
+            return LLMTimeoutError(f"Gemini API request timed out: {detail}")
         return LLMInvalidResponseError(f"Gemini client error (code={code}): {detail}")
 
     if isinstance(exc, ServerError):
@@ -189,6 +195,8 @@ def classify_llm_error(exc: BaseException) -> LLMIntegrationError:
             return LLMAuthenticationError(f"Gemini API authentication failed: {detail}")
         if _contains_any(detail, _QUOTA_INDICATORS):
             return LLMQuotaExhaustedError(f"Gemini API quota exhausted: {detail}")
+        if _contains_any(detail, _TIMEOUT_INDICATORS):
+            return LLMTimeoutError(f"Gemini API request timed out: {detail}")
         return LLMServiceError(f"Gemini API error: {detail}")
 
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
@@ -196,6 +204,11 @@ def classify_llm_error(exc: BaseException) -> LLMIntegrationError:
 
     if isinstance(exc, (ConnectionError, httpx.NetworkError, httpx.TransportError)):
         return LLMNetworkError(f"Network error communicating with Gemini API: {detail}")
+
+    if isinstance(exc, json.JSONDecodeError):
+        return LLMInvalidResponseError(
+            f"Model returned malformed JSON: {detail}"
+        )
 
     if isinstance(exc, ValidationError):
         return StructuredOutputValidationError(
@@ -207,6 +220,10 @@ def classify_llm_error(exc: BaseException) -> LLMIntegrationError:
         if isinstance(cause, ValidationError) or "validation" in detail.lower():
             return StructuredOutputValidationError(
                 f"Structured output parsing/validation failed: {detail}"
+            )
+        if isinstance(cause, json.JSONDecodeError) or "json" in detail.lower():
+            return LLMInvalidResponseError(
+                f"Model returned malformed JSON in structured response: {detail}"
             )
         return LLMInvalidResponseError(
             f"Model returned an unparsable structured response: {detail}"
@@ -222,19 +239,6 @@ def classify_llm_error(exc: BaseException) -> LLMIntegrationError:
         return LLMServiceError(f"Gemini client failure: {detail}")
 
     return LLMInvalidResponseError(f"Unexpected Gemini integration failure: {detail}")
-
-
-def _log_retry_attempt(retry_state: RetryCallState) -> None:
-    """Log retry attempts safely without exposing prompts or secrets."""
-    outcome = retry_state.outcome
-    exc_name = type(outcome.exception()).__name__ if outcome and outcome.failed else "UnknownError"
-    sleep_for = retry_state.next_action.sleep if retry_state.next_action else 0.0
-    _logger.warning(
-        "Transient LLM error (%s) on attempt %d; retrying in %.2fs",
-        exc_name,
-        retry_state.attempt_number,
-        sleep_for,
-    )
 
 
 def build_llm_retrying(
@@ -267,17 +271,4 @@ def build_llm_retrying(
         wait=wait_exponential_jitter(initial=min_wait_seconds, max=max_wait_seconds),
         retry=retry_if_exception_type(RETRYABLE_LLM_EXCEPTIONS),
         before_sleep=_before_sleep,
-    )
-
-
-def build_retry_decorator(max_retries: int = 3) -> Any:
-    """Return a Tenacity retry decorator for transient LLM/network operations."""
-    from tenacity import retry
-
-    return retry(
-        reraise=True,
-        stop=stop_after_attempt(1 + max(0, max_retries)),
-        wait=wait_exponential_jitter(initial=1.0, max=16.0),
-        retry=retry_if_exception_type(RETRYABLE_LLM_EXCEPTIONS),
-        before_sleep=_log_retry_attempt,
     )

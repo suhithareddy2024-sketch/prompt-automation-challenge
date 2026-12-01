@@ -88,16 +88,32 @@ def _valid_quantum_payload(
         "classical_ai_advantages": [
             "Mature GPU/CPU ecosystem, tooling, and predictable inference latency.",
             "Lower operational cost and proven deterministic guardrails.",
+            "Deterministic software testing, CI/CD, and observability pipelines.",
+            "Horizontal cloud scaling across commodity accelerators.",
+            "Seamless integration with relational databases and APIs without encoding overhead.",
         ],
         "quantum_computing_advantages": [
             "Theoretical asymptotic potential for specialized combinatorial optimization or simulation subroutines.",
+            "Interference-based amplitude amplification for structured search problems.",
+            "Natural representation of quantum many-body Hamiltonians for chemistry/materials.",
+            "Linear-algebra subroutines (HHL-style) under idealized fault-tolerant assumptions.",
+            "Hybrid variational exploration when paired with classical outer-loop optimizers.",
+        ],
+        "key_comparison_points": [
+            "Processing capabilities: Classical GPUs handle dense tensor workloads today; NISQ QPUs are constrained to shallow circuits.",
+            "Optimization: Classical MILP/metaheuristics solve large enterprise instances reliably; QAOA remains experimental.",
+            "Scalability: Classical clusters scale horizontally; physical qubit error rates limit circuit depth and width.",
+            "Reliability: Classical inference is reproducible; NISQ circuits suffer stochastic noise and decoherence.",
+            "Practical applications: Classical AI powers production automation now; quantum remains restricted to R&D pilots.",
         ],
         "comparison_matrix": {
             "computational_capabilities": "Classical AI excels at high-dimensional pattern recognition; quantum targets niche linear-algebra/combinatorial structures.",
+            "optimization": "Classical MILP, CP-SAT, and gradient methods solve large production instances; variational QAOA shows no broad NISQ advantage.",
             "processing_requirements": "Classical runs on commodity cloud GPUs; quantum requires cryogenic dilution refrigerators and classical pre/post-processing.",
             "accuracy_and_reliability": "Classical models provide reproducible execution; NISQ circuits suffer stochastic noise and decoherence.",
             "hardware_availability": "Classical hardware is ubiquitous; quantum processors have limited cloud queue access.",
             "scalability": "Classical scales horizontally across data centers; quantum scaling is constrained by physical qubit error rates.",
+            "practical_applications": "Classical AI runs live enterprise pipelines today; quantum applications remain limited to research simulations.",
             "security_considerations": "Both require access control; long-term quantum advances necessitate post-quantum cryptography migration.",
             "practical_limitations": "Classical faces data bias/cost; quantum faces data-loading bottlenecks and short coherence windows.",
             "future_possibilities": "Fault-tolerant hybrid quantum-classical pipelines could assist specific optimization and molecular tasks.",
@@ -110,11 +126,18 @@ def _valid_quantum_payload(
             "quantum_algorithms": "Specialized procedures such as QAOA, VQE, and Grover/Shor variants exploiting interference.",
             "quantum_machine_learning": "Parameterized quantum circuits or kernel methods explored for specialized learning tasks.",
             "hybrid_quantum_classical_computing": "Variational workflows pairing classical optimizers with quantum state evaluation.",
+            "qubit_instability": "High sensitivity of physical qubits to thermal fluctuations, crosstalk, and control-pulse drift.",
             "quantum_hardware_limitations": "Restricted qubit counts, sparse connectivity, and high error-correction overhead.",
             "noise_and_decoherence": "Environmental interference causing phase/bit flips and rapid loss of quantum state fidelity.",
+            "quantum_error_correction": "Encoding logical qubits across many physical qubits (e.g., surface codes) with large overhead.",
+            "nisq_systems": "Noisy Intermediate-Scale Quantum devices with 50-1000+ physical qubits lacking fault tolerance.",
         },
         "limitations": [
             "No demonstrated practical speedup over classical AI for routine business automation.",
+            "Short T1/T2 coherence windows restrict circuit depth before decoherence corrupts results.",
+            "Data-loading I/O bottlenecks erase asymptotic speedups on large classical datasets.",
+            "Lack of fault-tolerant quantum error correction prevents reliable multi-step production execution.",
+            "Limited qubit connectivity and compilation SWAP overhead degrade gate fidelity.",
         ],
         "risk_analysis": [
             {
@@ -143,6 +166,7 @@ def _valid_quantum_payload(
             "Classical AI provides mature frameworks, high throughput, deterministic governance, and "
             "superior cost-efficiency across low-, medium-, and high-criticality tasks today."
         ),
+        "can_replace_classical_ai_currently": False,
         "quantum_automatically_faster_claim_rejected": True,
         "no_fabricated_benchmarks_confirmed": True,
         "final_recommendation": (
@@ -167,6 +191,7 @@ def test_quantum_prompt_covers_categories_dimensions_concepts_and_rigor() -> Non
         assert concept.lower() in system_text
     for dimension in COMPARISON_DIMENSIONS_REQUIRED:
         assert dimension.lower() in system_text
+    assert "never claim that quantum computers can currently replace classical ai" in system_text
     assert "never claim that quantum computing is automatically faster" in system_text
     assert "never fabricate quantum performance benchmarks" in system_text
     assert "Medical decision support" in formatted[1].content
@@ -174,6 +199,11 @@ def test_quantum_prompt_covers_categories_dimensions_concepts_and_rigor() -> Non
 
 def test_schema_enforces_scientific_integrity_invariants() -> None:
     """QuantumComparisonAnalysis rejects violated integrity invariants and missing fields."""
+    bad_replace = _valid_quantum_payload()
+    bad_replace["can_replace_classical_ai_currently"] = True
+    with pytest.raises(ValidationError):
+        QuantumComparisonAnalysis.model_validate(bad_replace)
+
     bad_faster = _valid_quantum_payload()
     bad_faster["quantum_automatically_faster_claim_rejected"] = False
     with pytest.raises(ValidationError):
@@ -312,3 +342,68 @@ def test_chain_handles_invalid_and_incomplete_llm_responses() -> None:
     with patch.object(chat_model.client.models, "generate_content", mock_incomplete):
         with pytest.raises(StructuredOutputValidationError):
             chain.analyze({"criticality_level": "low"})
+
+
+def test_quantum_model_input_uppercase_tier_custom_suite_and_schema_edge_cases() -> None:
+    """QuantumComparisonChain handles QuantumTaskInput, uppercase tiers, custom suites, and blank checks."""
+    from src.schemas.quantum import QuantumTaskInput
+
+    factory, executor = _make_executor()
+    chain = QuantumComparisonChain(executor=executor)
+    chat_model = factory.get_chat_model()
+
+    # 1. Uppercase criticality string + HIGH score cap under EXPERIMENTAL_NISQ
+    high_over = _valid_quantum_payload(
+        criticality_level="high",
+        quantum_score=80,
+        maturity_stage=QuantumMaturityStage.EXPERIMENTAL_NISQ.value,
+    )
+    with patch.object(
+        chat_model.client.models,
+        "generate_content",
+        MagicMock(return_value=_make_genai_response(high_over)),
+    ):
+        res = chain.analyze({"criticality_level": "HIGH"})
+    assert res.criticality_level == CriticalityLevel.HIGH
+    assert res.quantum_computing_feasibility.score == 45
+    assert res.can_replace_classical_ai_currently is False
+
+    # 2. Custom inputs in analyze_all_categories + direct QuantumTaskInput
+    custom_inputs = {
+        CriticalityLevel.LOW: QuantumTaskInput(
+            criticality_level=CriticalityLevel.LOW,
+            task_category="Custom Low Tier",
+            task_examples=["Text tagging"],
+        ),
+        CriticalityLevel.MEDIUM: QuantumTaskInput(
+            criticality_level=CriticalityLevel.MEDIUM,
+            task_category="Custom Medium Tier",
+            task_examples=["Route optimization"],
+        ),
+        CriticalityLevel.HIGH: QuantumTaskInput(
+            criticality_level=CriticalityLevel.HIGH,
+            task_category="Custom High Tier",
+            task_examples=["Clinical triage"],
+        ),
+    }
+    responses = [
+        _make_genai_response(_valid_quantum_payload(criticality_level="low", task_category="Custom Low Tier")),
+        _make_genai_response(_valid_quantum_payload(criticality_level="medium", task_category="Custom Medium Tier")),
+        _make_genai_response(_valid_quantum_payload(criticality_level="high", task_category="Custom High Tier")),
+    ]
+    with patch.object(
+        chat_model.client.models,
+        "generate_content",
+        MagicMock(side_effect=responses),
+    ):
+        custom_suite = chain.analyze_all_categories(custom_inputs=custom_inputs)
+    assert custom_suite[CriticalityLevel.MEDIUM].task_category == "Custom Medium Tier"
+
+    # 3. Non-mapping input and blank list item validation
+    with pytest.raises(TypeError):
+        chain.analyze(42)  # type: ignore[arg-type]
+
+    bad_blank = _valid_quantum_payload()
+    bad_blank["key_comparison_points"][2] = "   "
+    with pytest.raises(ValidationError):
+        QuantumComparisonAnalysis.model_validate(bad_blank)

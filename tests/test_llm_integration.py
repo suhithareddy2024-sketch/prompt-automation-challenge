@@ -9,13 +9,16 @@ import httpx
 import pytest
 from google.genai import types
 from google.genai.errors import ClientError, ServerError
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_google_genai.chat_models import (
     GoogleAPIError,
     GoogleAuthenticationError,
+    GoogleContextOverflowError,
     GoogleInvalidRequestError,
+    GoogleModelNotFoundError,
     GooglePermissionDeniedError,
     GoogleRateLimitError,
 )
@@ -196,6 +199,7 @@ def test_lcel_structured_output_validation_with_mocked_gemini_client() -> None:
     assert result.task_title == "Automated Refunds"
     assert result.feasibility_score == 82
     assert len(result.mitigations) == 2
+    assert factory.cache_hits == 1
 
 
 def test_structured_output_validation_failure_raises_error() -> None:
@@ -261,6 +265,18 @@ def test_invalid_non_json_model_response_raises_invalid_response_error() -> None
             ClientError(403, {"error": {"message": "API_KEY_INVALID"}}),
             LLMAuthenticationError,
         ),
+        (
+            ClientError(429, {"error": {"message": "You exceeded your current quota."}}),
+            LLMQuotaExhaustedError,
+        ),
+        (
+            GoogleContextOverflowError(400, {"error": {"message": "Context length exceeded"}}),
+            LLMInvalidResponseError,
+        ),
+        (
+            GoogleModelNotFoundError(404, {"error": {"message": "Model not found"}}),
+            LLMInvalidResponseError,
+        ),
     ],
 )
 def test_non_retryable_api_failures_fail_immediately(
@@ -288,8 +304,12 @@ def test_non_retryable_api_failures_fail_immediately(
     ("transient_exc", "expected_error"),
     [
         (GoogleRateLimitError("429 Too many requests per minute"), LLMRateLimitError),
+        (ClientError(429, {"error": {"message": "Too many requests"}}), LLMRateLimitError),
         (httpx.ReadTimeout("Timed out waiting for Gemini"), LLMTimeoutError),
+        (TimeoutError("Socket read timeout"), LLMTimeoutError),
+        (ServerError(504, {"error": {"message": "Gateway timeout"}}), LLMTimeoutError),
         (httpx.ConnectError("DNS resolution failed"), LLMNetworkError),
+        (ConnectionError("Network disconnected"), LLMNetworkError),
         (ServerError(503, {"error": {"message": "Service unavailable"}}), LLMServiceError),
         (GoogleAPIError(500, {"error": {"message": "Internal error"}}), LLMServiceError),
     ],
@@ -402,3 +422,163 @@ def test_aimessage_structured_chain_compatibility_check() -> None:
     # Confirm prompt is the first step in the LCEL RunnableSequence.
     assert chain.first == _sample_prompt()
     assert isinstance(AIMessage(content="{}"), AIMessage)
+
+
+def test_structured_output_binding_is_cached_per_model_and_schema() -> None:
+    """with_structured_output binding is reused across calls until factory cache resets."""
+    factory = GeminiClientFactory(_make_config())
+    executor = GeminiChainExecutor(factory)
+
+    with patch("src.llm.ChatGoogleGenerativeAI") as mock_cls:
+        model_one = MagicMock(spec=ChatGoogleGenerativeAI)
+        model_two = MagicMock(spec=ChatGoogleGenerativeAI)
+        model_one.with_structured_output.return_value = MagicMock()
+        model_two.with_structured_output.return_value = MagicMock()
+        mock_cls.side_effect = [model_one, model_two]
+
+        executor.build_structured_chain(_sample_prompt(), SampleRiskAssessment)
+        executor.build_structured_chain(_sample_prompt(), SampleRiskAssessment)
+        model_one.with_structured_output.assert_called_once_with(
+            SampleRiskAssessment,
+            method="json_schema",
+            include_raw=True,
+        )
+
+        # Resetting factory cache invalidates the bound structured runnable cleanly.
+        factory.reset_cache()
+        executor.build_structured_chain(_sample_prompt(), SampleRiskAssessment)
+        model_two.with_structured_output.assert_called_once()
+
+
+def test_extract_token_usage_preserves_zero_counts() -> None:
+    """extract_token_usage does not drop genuine zero token metrics."""
+    from src.utils.metrics import extract_token_usage
+
+    msg = AIMessage(
+        content="{}",
+        usage_metadata={"input_tokens": 0, "output_tokens": 12, "total_tokens": 12},
+    )
+    usage = extract_token_usage(msg)
+    assert usage is not None
+    assert usage.input_tokens == 0
+    assert usage.output_tokens == 12
+    assert usage.total_tokens == 12
+
+
+def test_malformed_json_and_parser_validation_errors_are_classified_without_retry() -> None:
+    """Truncated JSON, JSONDecodeError, and OutputParserException fail without retrying."""
+    import json
+
+    from pydantic import ValidationError
+
+    from src.utils.error_handler import classify_llm_error
+
+    factory = GeminiClientFactory(_make_config(max_retries=2))
+    executor = GeminiChainExecutor(factory, retry_min_wait_seconds=0.0, retry_max_wait_seconds=0.0)
+    chat_model = factory.get_chat_model()
+
+    # Unparsable malformed JSON from Gemini fails immediately without retries.
+    mock_malformed = MagicMock(return_value=_make_genai_response("{bad json: ["))
+    with patch.object(chat_model.client.models, "generate_content", mock_malformed):
+        with pytest.raises(LLMInvalidResponseError):
+            executor.invoke_structured(
+                _sample_prompt(),
+                SampleRiskAssessment,
+                {"domain": "e-commerce", "task_name": "Malformed"},
+            )
+    assert mock_malformed.call_count == 1
+
+    # Truncated JSON repaired to an incomplete dict fails Pydantic validation without retries.
+    mock_truncated = MagicMock(return_value=_make_genai_response('{"task_title": "broken'))
+    with patch.object(chat_model.client.models, "generate_content", mock_truncated):
+        with pytest.raises(StructuredOutputValidationError):
+            executor.invoke_structured(
+                _sample_prompt(),
+                SampleRiskAssessment,
+                {"domain": "e-commerce", "task_name": "Truncated"},
+            )
+    assert mock_truncated.call_count == 1
+
+    decode_err = json.JSONDecodeError("Expecting value", "bad", 0)
+    assert isinstance(classify_llm_error(decode_err), LLMInvalidResponseError)
+
+    try:
+        SampleRiskAssessment.model_validate({"task_title": "", "feasibility_score": 200, "mitigations": []})
+    except ValidationError as val_exc:
+        parser_exc = OutputParserException("Failed to parse")
+        parser_exc.__cause__ = val_exc
+        assert isinstance(classify_llm_error(parser_exc), StructuredOutputValidationError)
+
+
+def test_llm_classification_branches_text_empty_and_structured_edge_cases() -> None:
+    """Cover remaining error classification branches, execution mode detection, and metrics summary."""
+    from google.genai.errors import APIError
+    from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
+
+    from src.utils.error_handler import classify_llm_error
+    from src.utils.metrics import ExecutionMetrics, ExecutionMode, extract_token_usage
+
+    # 1. Error classification branches
+    assert isinstance(classify_llm_error(ClientError(408, {"error": {"message": "Timeout"}})), LLMTimeoutError)
+    assert isinstance(classify_llm_error(ClientError(400, {"error": {"message": "Bad param"}})), LLMInvalidResponseError)
+    assert isinstance(classify_llm_error(APIError(401, {"error": {"message": "API_KEY_INVALID"}})), LLMAuthenticationError)
+    assert isinstance(classify_llm_error(APIError(429, {"error": {"message": "quota exceeded"}})), LLMQuotaExhaustedError)
+    assert isinstance(classify_llm_error(APIError(504, {"error": {"message": "deadline exceeded"}})), LLMTimeoutError)
+    assert isinstance(classify_llm_error(APIError(500, {"error": {"message": "backend error"}})), LLMServiceError)
+    assert isinstance(classify_llm_error(GoogleAPIError(401, {"error": {"message": "API key not valid"}})), LLMAuthenticationError)
+    assert isinstance(classify_llm_error(GoogleAPIError(429, {"error": {"message": "quota exceeded"}})), LLMQuotaExhaustedError)
+    assert isinstance(classify_llm_error(GoogleAPIError(504, {"error": {"message": "request timed out"}})), LLMTimeoutError)
+    assert isinstance(classify_llm_error(GoogleInvalidRequestError("bad argument")), LLMInvalidResponseError)
+    assert isinstance(classify_llm_error(ChatGoogleGenerativeAIError("api key expired")), LLMAuthenticationError)
+    assert isinstance(classify_llm_error(ChatGoogleGenerativeAIError("daily limit")), LLMQuotaExhaustedError)
+    assert isinstance(classify_llm_error(ChatGoogleGenerativeAIError("timeout")), LLMTimeoutError)
+    assert isinstance(classify_llm_error(ChatGoogleGenerativeAIError("generic")), LLMServiceError)
+    assert isinstance(classify_llm_error(OutputParserException("cannot parse")), LLMInvalidResponseError)
+    assert isinstance(classify_llm_error(ValueError("unexpected")), LLMInvalidResponseError)
+
+    # 2. Factory execution mode detection & text chain empty response
+    factory = GeminiClientFactory(_make_config(max_retries=0))
+    assert factory.detect_execution_mode() == ExecutionMode.LIVE
+    executor = GeminiChainExecutor(factory, retry_min_wait_seconds=0.0, retry_max_wait_seconds=0.0)
+    assert executor.build_text_chain(_sample_prompt()) is not None
+
+    chat_model = factory.get_chat_model()
+    assert factory.detect_execution_mode() == ExecutionMode.LIVE
+    with patch.object(chat_model.client.models, "generate_content", MagicMock(return_value=_make_genai_response("   "))):
+        assert factory.detect_execution_mode() == ExecutionMode.MOCK
+        with pytest.raises(LLMInvalidResponseError):
+            executor.invoke_text(_sample_prompt(), {"domain": "medical", "task_name": "Empty"})
+
+    # 3. _validate_structured_result edge cases
+    assert isinstance(
+        executor._validate_structured_result(
+            {"parsed": {"task_title": "DictParsed", "feasibility_score": 70, "mitigations": ["Gate"]}},
+            SampleRiskAssessment,
+        ),
+        SampleRiskAssessment,
+    )
+    with pytest.raises(StructuredOutputValidationError):
+        executor._validate_structured_result(
+            {"parsed": {"task_title": "", "feasibility_score": 200, "mitigations": []}},
+            SampleRiskAssessment,
+        )
+    with pytest.raises(LLMInvalidResponseError):
+        executor._validate_structured_result("unexpected_string", SampleRiskAssessment)
+    with pytest.raises(LLMInvalidResponseError):
+        executor._validate_structured_result({"parsed": None, "raw": AIMessage(content="")}, SampleRiskAssessment)
+    with pytest.raises(StructuredOutputValidationError):
+        executor._validate_structured_result({"parsed": None, "raw": AIMessage(content="{}")}, SampleRiskAssessment)
+
+    # 4. Token extraction fallbacks & ExecutionMetrics summary
+    from types import SimpleNamespace
+
+    assert extract_token_usage(None) is None
+    assert extract_token_usage(AIMessage(content="x", response_metadata={"usage_metadata": {"prompt_token_count": 5, "candidates_token_count": 7, "total_token_count": 12}})).total_tokens == 12  # type: ignore[union-attr]
+    assert extract_token_usage(SimpleNamespace(usage_metadata={"input_tokens": True})) is None
+
+    metrics = ExecutionMetrics()
+    assert metrics.summary()["total_tokens"] is None
+    metrics.record_token_usage(extract_token_usage(AIMessage(content="x", usage_metadata={"input_tokens": 10, "output_tokens": 20, "total_tokens": 30})))
+    metrics.latencies_ms.append(12.5)
+    assert metrics.summary()["total_tokens"] == 30
+    assert metrics.summary()["average_latency_ms"] == 12.5

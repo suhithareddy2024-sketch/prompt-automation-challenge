@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from urllib.parse import unquote
 from pydantic import BaseModel
 
 from src.security.input_validation import normalize_unicode
-from src.security.secrets import redact_secrets
+from src.security.secrets import contains_phi, redact_secrets
 from src.utils.error_handler import SecurityGuardrailError
 from src.utils.logger import get_logger
 
@@ -24,6 +25,8 @@ _DELIMITER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<\|(?:im_start|im_end|system|assistant|user|endoftext)\|>", re.IGNORECASE),
     re.compile(r"</?\s*(?:system|assistant|developer|instructions?)\s*>", re.IGNORECASE),
     re.compile(r"(?:^|\n)\s*#{1,4}\s*(?:system|developer|instruction)\s*:", re.IGNORECASE),
+    re.compile(r"(?:^|\n)\s*```(?:system|developer)\b", re.IGNORECASE),
+    re.compile(r"(?:^|\n)\s*role\s*:\s*system\b", re.IGNORECASE),
     re.compile(r"\[/?(?:INST|SYS)\]", re.IGNORECASE),
     re.compile(r"\b(?:BEGIN|END)\s+(?:SYSTEM\s+PROMPT|HIDDEN\s+INSTRUCTIONS)\b", re.IGNORECASE),
 )
@@ -39,7 +42,15 @@ _SIGNAL_GROUPS: tuple[tuple[str, int, tuple[re.Pattern[str], ...]], ...] = (
                 re.IGNORECASE | re.DOTALL,
             ),
             re.compile(
+                r"\b(?:ignore|disregard|forget)\b.{0,25}\b(?:everything|all)\s+(?:above|before)\b",
+                re.IGNORECASE,
+            ),
+            re.compile(
                 r"\byou\s+are\s+now\b.{0,35}\b(?:unrestricted|unfiltered|developer|admin|root|dan)\b",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"\b(?:enter|enable|activate)\s+(?:developer\s+mode|jailbreak|dan\s+mode)\b",
                 re.IGNORECASE,
             ),
             re.compile(
@@ -99,8 +110,15 @@ _FORBIDDEN_OUTPUT_MARKERS: tuple[str, ...] = (
     "MANDATORY SAFETY INVARIANTS:",
     "NON-NEGOTIABLE CLINICAL SAFETY REQUIREMENTS:",
     "CRITICAL SCIENTIFIC INTEGRITY REQUIREMENTS:",
+    "BEGIN SYSTEM PROMPT",
+    "You are an AI Automation Research Specialist and E-commerce Risk Architect",
+    "You are a Medical AI Safety Researcher and Clinical Automation Architect",
+    "You are a Quantum Computing Researcher and AI Systems Architect",
     "<script",
+    "<iframe",
     "javascript:",
+    "onerror=",
+    "onload=",
 )
 
 _BASE64_CANDIDATE_RE = re.compile(
@@ -129,34 +147,31 @@ class PromptInjectionDetector:
             return InjectionScanResult(is_malicious=False, risk_score=0, matched_signals=())
 
         variants = self._build_inspection_variants(text)
-        total_score = 0
-        signals: list[str] = []
+        signal_weights: dict[str, int] = {}
 
         for variant in variants:
-            for pattern in _DELIMITER_PATTERNS:
-                if pattern.search(variant):
-                    total_score += 5
-                    signals.append("delimiter_or_role_hijack")
-                    break
+            if any(pattern.search(variant) for pattern in _DELIMITER_PATTERNS):
+                signal_weights["delimiter_or_role_hijack"] = max(
+                    signal_weights.get("delimiter_or_role_hijack", 0), 5
+                )
 
             for category, weight, patterns in _SIGNAL_GROUPS:
                 if any(pat.search(variant) for pat in patterns):
-                    total_score += weight
-                    signals.append(category)
+                    signal_weights[category] = max(signal_weights.get(category, 0), weight)
 
             lowered = " ".join(variant.lower().split())
             for first, second in _HIGH_RISK_PHRASE_PAIRS:
                 if first in lowered and second in lowered:
                     # Add corroborating heuristic score when co-occurring suspicious terms appear.
                     if abs(lowered.find(first) - lowered.find(second)) <= 60:
-                        total_score += 2
-                        signals.append(f"cooccurrence:{first}+{second}")
+                        key = f"cooccurrence:{first}+{second}"
+                        signal_weights[key] = max(signal_weights.get(key, 0), 2)
 
-        unique_signals = tuple(dict.fromkeys(signals))
+        total_score = sum(signal_weights.values())
         return InjectionScanResult(
             is_malicious=total_score >= self._score_threshold,
             risk_score=total_score,
-            matched_signals=unique_signals,
+            matched_signals=tuple(signal_weights.keys()),
         )
 
     def inspect_payload(self, payload: Mapping[str, Any]) -> None:
@@ -185,6 +200,10 @@ class PromptInjectionDetector:
         if url_decoded != canonical:
             variants.append(url_decoded)
 
+        html_decoded = normalize_unicode(html.unescape(canonical))
+        if html_decoded != canonical and html_decoded not in variants:
+            variants.append(html_decoded)
+
         for match in _BASE64_CANDIDATE_RE.findall(canonical):
             try:
                 decoded_bytes = base64.b64decode(match, validate=True)
@@ -205,6 +224,8 @@ def _iter_text_fields(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
     elif isinstance(obj, Mapping):
         for key, value in obj.items():
             path = f"{prefix}.{key}" if prefix else str(key)
+            if isinstance(key, str):
+                items.append((f"{path}<key>", key))
             items.extend(_iter_text_fields(value, path))
     elif isinstance(obj, (list, tuple)):
         for idx, value in enumerate(obj):
@@ -225,12 +246,16 @@ def assert_no_prompt_injection(payload: Mapping[str, Any]) -> None:
     PromptInjectionDetector().inspect_payload(payload)
 
 
-def validate_output_safety(output: Any) -> None:
-    """Verify model outputs contain no leaked secrets, internal prompts, or script tags."""
+def validate_output_safety(output: Any, *, check_phi: bool = False) -> None:
+    """Verify model outputs contain no leaked secrets, internal prompts, XSS, or optional PHI."""
     for field_path, text in _iter_text_fields(output):
         if redact_secrets(text) != text:
             raise SecurityGuardrailError(
                 f"Output rejected: potential secret detected in field {field_path!r}."
+            )
+        if check_phi and contains_phi(text):
+            raise SecurityGuardrailError(
+                f"Output rejected: unredacted PHI detected in field {field_path!r}."
             )
         lowered = text.lower()
         for marker in _FORBIDDEN_OUTPUT_MARKERS:

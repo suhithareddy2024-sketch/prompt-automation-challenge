@@ -22,6 +22,7 @@ from src.schemas.ecommerce import EcommerceRiskAnalysis
 from src.schemas.medical import MedicalRiskAnalysis
 from src.schemas.quantum import QuantumComparisonAnalysis
 from src.utils.error_handler import (
+    ChainExecutionError,
     ConfigurationError,
     LLMAuthenticationError,
     LLMTimeoutError,
@@ -152,14 +153,35 @@ def _quantum_response_payload(level: str) -> dict[str, Any]:
             "maturity_stage": "experimental_nisq",
             "rationale": "NISQ devices remain noisy and experimental.",
         },
-        "classical_ai_advantages": ["Predictable latency and mature tooling."],
-        "quantum_computing_advantages": ["Theoretical potential on niche optimization problems."],
+        "classical_ai_advantages": [
+            "Predictable latency and mature tooling.",
+            "Horizontal cloud scaling on commodity GPUs/CPUs.",
+            "Reproducible deterministic outputs and observability.",
+            "Lower cost per inference across production workloads.",
+            "Direct integration with enterprise data pipelines.",
+        ],
+        "quantum_computing_advantages": [
+            "Theoretical potential on niche optimization problems.",
+            "Amplitude amplification for structured search subroutines.",
+            "Native simulation of quantum chemical Hamiltonians.",
+            "Specialized linear-algebra speedups under fault tolerance.",
+            "Hybrid variational exploration with classical optimizers.",
+        ],
+        "key_comparison_points": [
+            "Processing capabilities: Classical handles broad ML today; NISQ QPUs run shallow circuits.",
+            "Optimization: Classical solvers scale reliably; QAOA remains experimental.",
+            "Scalability: Classical clusters scale horizontally; physical qubit noise caps depth.",
+            "Reliability: Classical inference is reproducible; NISQ suffers decoherence.",
+            "Practical applications: Classical powers live workflows; quantum stays in R&D.",
+        ],
         "comparison_matrix": {
             "computational_capabilities": "Classical handles broad ML; quantum targets specialized structure.",
+            "optimization": "Classical MILP and heuristics dominate today; QAOA is exploratory.",
             "processing_requirements": "Classical uses GPUs; quantum needs cryogenic control.",
             "accuracy_and_reliability": "Classical is reproducible; NISQ is noisy.",
             "hardware_availability": "Classical is ubiquitous; quantum is scarce.",
             "scalability": "Classical scales horizontally; quantum is qubit-limited.",
+            "practical_applications": "Classical runs production pipelines; quantum is research-only.",
             "security_considerations": "Post-quantum cryptography migration planning needed.",
             "practical_limitations": "Quantum faces decoherence and I/O bottlenecks.",
             "future_possibilities": "Hybrid fault-tolerant workflows may assist specialized subtasks.",
@@ -172,10 +194,19 @@ def _quantum_response_payload(level: str) -> dict[str, Any]:
             "quantum_algorithms": "Algorithms leveraging interference such as QAOA/VQE.",
             "quantum_machine_learning": "Parameterized quantum circuit learning models.",
             "hybrid_quantum_classical_computing": "Classical optimization loops around quantum circuits.",
+            "qubit_instability": "Thermal noise and control drift destabilizing physical qubits.",
             "quantum_hardware_limitations": "Qubit connectivity and error-correction overhead.",
             "noise_and_decoherence": "Environmental noise degrading quantum state fidelity.",
+            "quantum_error_correction": "Logical qubit encoding requiring heavy physical qubit overhead.",
+            "nisq_systems": "Noisy Intermediate-Scale Quantum hardware without fault tolerance.",
         },
-        "limitations": ["No demonstrated general speedup over classical AI today."],
+        "limitations": [
+            "No demonstrated general speedup over classical AI today.",
+            "Qubit instability and short coherence times cap circuit depth.",
+            "Data-loading bottlenecks offset theoretical speedups on large datasets.",
+            "Fault-tolerant quantum error correction is not yet scalable.",
+            "Sparse qubit connectivity introduces noisy SWAP gate overhead.",
+        ],
         "risk_analysis": [
             {
                 "risk_name": "Decoherence errors",
@@ -192,6 +223,7 @@ def _quantum_response_payload(level: str) -> dict[str, Any]:
         "why_classical_ai_remains_practical": (
             "Classical AI provides superior reliability, cost, and readiness for present-day tasks."
         ),
+        "can_replace_classical_ai_currently": False,
         "quantum_automatically_faster_claim_rejected": True,
         "no_fabricated_benchmarks_confirmed": True,
         "final_recommendation": "Use classical AI today while tracking hybrid quantum R&D.",
@@ -454,3 +486,156 @@ def test_orchestrator_marks_failed_when_report_generation_fails(tmp_path: Path) 
 
     assert orchestrator.metrics.records[-1].status == TaskStatus.FAILED
     assert orchestrator.metrics.records[-1].error_type == "ReportGenerationError"
+
+
+def test_orchestrator_wraps_unexpected_exceptions_and_reports_partial_suite_failure(
+    tmp_path: Path,
+) -> None:
+    """Unexpected errors wrap into ChainExecutionError and partial failures generate no fake reports."""
+    cfg = _make_app_config(tmp_path / "reports", max_retries=0)
+    executor = GeminiChainExecutor(
+        GeminiClientFactory(cfg.gemini),
+        retry_min_wait_seconds=0.0,
+        retry_max_wait_seconds=0.0,
+    )
+    orchestrator = RiskAnalysisOrchestrator(cfg, executor=executor)
+    chat_model = executor.factory.get_chat_model()
+
+    # 1. Unexpected RuntimeError inside a chain wraps cleanly in ChainExecutionError.
+    with patch.object(
+        orchestrator._chain_instances["ecommerce"],
+        "analyze",
+        side_effect=RuntimeError("unexpected internal crash"),
+    ):
+        with pytest.raises(ChainExecutionError, match="unexpectedly"):
+            orchestrator.run_ecommerce_task(
+                {
+                    "task_name": "Order Processing",
+                    "task_description": "Process orders cleanly.",
+                },
+                generate_report=False,
+            )
+    assert orchestrator.metrics.records[-1].status == TaskStatus.FAILED
+    assert orchestrator.metrics.records[-1].error_type == "RuntimeError"
+
+    # 2. Partial failure in run_all_tasks(continue_on_error=True): Task 1 & 3 succeed, Task 2 fails.
+    responses = [
+        _make_genai_response(_ecommerce_response_payload()),
+        httpx.ReadTimeout("Medical call timed out"),
+        _make_genai_response(_quantum_response_payload("low")),
+        _make_genai_response(_quantum_response_payload("medium")),
+        _make_genai_response(_quantum_response_payload("high")),
+    ]
+    mock_generate = MagicMock(side_effect=responses)
+
+    with patch.object(chat_model.client.models, "generate_content", mock_generate):
+        suite = orchestrator.run_all_tasks(
+            ecommerce_payload={
+                "task_name": "E-commerce Refund Triage",
+                "task_description": "Assess customer refund requests safely.",
+            },
+            medical_payload={
+                "task_name": "Medical Record Summarization",
+                "task_description": "Summarize inpatient discharge notes for physician review.",
+            },
+            report_prefix="partial",
+            continue_on_error=True,
+        )
+
+    assert suite.status == TaskStatus.PARTIAL_FAILURE
+    assert suite.results["ecommerce"].status == TaskStatus.SUCCEEDED
+    assert suite.results["ecommerce"].report_paths["json"].exists()
+    assert suite.results["medical"].status == TaskStatus.FAILED
+    assert suite.results["medical"].result is None
+    assert suite.results["medical"].report_paths == {}
+    assert suite.results["medical"].error_type == "LLMTimeoutError"
+    assert suite.results["quantum"].status == TaskStatus.SUCCEEDED
+    assert "medical" in suite.errors
+    assert not (tmp_path / "reports" / "partial_medical.json").exists()
+    summary_md = suite.summary_report_paths["markdown"].read_text(encoding="utf-8")
+    assert "PARTIAL_FAILURE" in summary_md or "partial_failure" in summary_md
+    assert "LLMTimeoutError" in summary_md
+
+
+def test_orchestrator_unsupported_task_output_mismatch_and_all_fail_suite(
+    tmp_path: Path,
+) -> None:
+    """Verify unsupported tasks, invalid payload types, output schema mismatch, and all-fail suites."""
+    cfg = _make_app_config(tmp_path / "reports", max_retries=0)
+    executor = GeminiChainExecutor(
+        GeminiClientFactory(cfg.gemini),
+        retry_min_wait_seconds=0.0,
+        retry_max_wait_seconds=0.0,
+    )
+    orchestrator = RiskAnalysisOrchestrator(cfg, executor=executor)
+    chat_model = executor.factory.get_chat_model()
+
+    with pytest.raises(ValueError, match="Unsupported task engine"):
+        orchestrator.run_task("unknown_task", {"task_name": "Test"})
+
+    with pytest.raises(SecurityGuardrailError, match="mapping or Pydantic"):
+        orchestrator.run_ecommerce_task(["bad", "payload"])  # type: ignore[arg-type]
+
+    with pytest.raises(StructuredOutputValidationError):
+        orchestrator._validate_task_output("ecommerce", {"wrong": "type"})
+
+    # All tasks fail with continue_on_error=True -> TaskStatus.FAILED
+    with patch.object(
+        chat_model.client.models,
+        "generate_content",
+        MagicMock(side_effect=httpx.ConnectError("offline")),
+    ):
+        failed_suite = orchestrator.run_all_tasks(
+            ecommerce_payload={"task_name": "Orders", "task_description": "Process customer orders."},
+            medical_payload={"task_name": "Charts", "task_description": "Summarize clinical charts."},
+            quantum_payload={"criticality_level": "low"},
+            generate_report=False,
+            continue_on_error=True,
+        )
+    assert failed_suite.status == TaskStatus.FAILED
+    assert len(failed_suite.errors) == 3
+
+
+def test_orchestrator_output_consistency_client_reuse_and_telemetry(tmp_path: Path) -> None:
+    """Repeated runs reuse cached Gemini client/bindings and produce consistent outputs & telemetry."""
+    from src.schemas.ecommerce import EcommerceTransactionLimits
+
+    cfg = _make_app_config(tmp_path / "reports", max_retries=1)
+    executor = GeminiChainExecutor(
+        GeminiClientFactory(cfg.gemini),
+        retry_min_wait_seconds=0.0,
+        retry_max_wait_seconds=0.0,
+    )
+    orchestrator = RiskAnalysisOrchestrator(cfg, executor=executor)
+    assert orchestrator.config is cfg
+    assert orchestrator.llm_executor is executor
+    assert orchestrator.report_generator.output_dir == tmp_path / "reports"
+
+    chat_model = executor.factory.get_chat_model()
+    payload = {
+        "task_name": "E-commerce Refund Triage",
+        "workflow_category": "refund_processing",
+        "task_description": "Assess customer refund requests under configured limits.",
+        "estimated_transaction_value": 120.0,
+        "involves_financial_transaction": True,
+        "transaction_limits": EcommerceTransactionLimits(),
+    }
+
+    mock_generate = MagicMock(
+        side_effect=[
+            _make_genai_response(_ecommerce_response_payload(), include_usage=True),
+            _make_genai_response(_ecommerce_response_payload(), include_usage=True),
+        ]
+    )
+    with patch.object(chat_model.client.models, "generate_content", mock_generate):
+        first = orchestrator.run_ecommerce_task(payload, generate_report=False)
+        second = orchestrator.run_ecommerce_task(payload, generate_report=False)
+
+    assert first.result == second.result
+    assert first.metrics.duration_ms >= 0.0
+    assert second.metrics.cache_hit is True
+    assert orchestrator.metrics.total_runs == 2
+    assert orchestrator.metrics.successful_runs == 2
+    assert orchestrator.metrics.cache_misses == 0 or orchestrator.metrics.cache_hits >= 1
+    assert orchestrator.metrics.total_tokens == 720
+    assert len(orchestrator.metrics.latencies_ms) == 2

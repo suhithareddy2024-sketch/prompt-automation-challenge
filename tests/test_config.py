@@ -95,7 +95,7 @@ def test_google_api_key_fallback(
 
 @pytest.mark.parametrize(
     "raw_key",
-    ["", "   ", "your_gemini_api_key_here", "changeme"],
+    ["", "   ", "your_gemini_api_key_here", "your_actual_api_key_here", "changeme"],
 )
 def test_missing_or_placeholder_api_key_rejected(
     monkeypatch: pytest.MonkeyPatch,
